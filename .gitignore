@@ -1,0 +1,25 @@
+# Raw and derived data: Kaggle rules forbid redistribution. Use `python -m amex.download`.
+data/
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.csv.zip
+
+# Model artefacts (rebuilt by the pipeline)
+models/
+
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Local editor / agent settings
+.claude/settings.local.json
+
+# Secrets (never in the repo)
+.kaggle/
+kaggle.json
+access_token
+.env

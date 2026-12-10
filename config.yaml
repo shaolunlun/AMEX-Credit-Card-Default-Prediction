@@ -1,0 +1,23 @@
+# Central configuration. Every stage reads this file, so a change here is the only
+# thing needed to re-run the pipeline with different settings.
+
+seed: 42
+
+kaggle:
+  competition: amex-default-prediction
+  parquet_dataset: raddar/amex-data-integer-dtypes-parquet-format
+
+paths:
+  raw_dir: data/raw                       # downloaded files (gitignored)
+  train_parquet: data/raw/parquet/train.parquet
+  test_parquet: data/raw/parquet/test.parquet   # optional, unlabelled, later months
+  labels_csv: data/raw/labels/train_labels.csv
+  duckdb: data/amex.duckdb                # DuckDB catalogue (views over the parquet files)
+  reports_dir: reports                    # small, committed outputs (tables, figures)
+  figures_dir: reports/figures
+
+duckdb:
+  # Keep DuckDB well under the free RAM on this machine; it spills to disk beyond this.
+  memory_limit: 4GB
+  threads: 8
+  temp_dir: data/duckdb_tmp
