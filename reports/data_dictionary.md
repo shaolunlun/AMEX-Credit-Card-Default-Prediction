@@ -71,8 +71,9 @@ Mean 12.05 statements per customer.
 
 **Observation window.** Distinct months of each customer's *last* statement: 2018-03.
 Maximum statements by one customer in one month: 1. So every label is measured
-from the same point in time, and a customer with fewer than 13 statements is one whose
-history *starts* later (a newer account), not one who left early.
+from the same point in time, and a customer with fewer than 13 statements has a shorter
+history (a newer account) or skipped a month, never one who left early. Phase 1 EDA counts
+the customers with gaps.
 
 ## Feature groups
 

@@ -12,11 +12,7 @@ import pandas as pd
 
 from amex.config import path
 from amex.db import connect, fetch_one, register_sources
-
-GROUPS = {"D": "Delinquency", "S": "Spend", "P": "Payment", "B": "Balance", "R": "Risk"}
-# Declared categorical by the competition's data description.
-CATEGORICAL = ["B_30", "B_38", "D_114", "D_116", "D_117", "D_120", "D_126", "D_63", "D_64", "D_66", "D_68"]
-ID_COLS = {"customer_ID", "S_2"}
+from amex.schema import CATEGORICAL, GROUPS, ID_COLS
 
 
 def _md_table(df: pd.DataFrame) -> str:
@@ -151,8 +147,9 @@ Mean {stmts_mean:.2f} statements per customer.
 
 **Observation window.** Distinct months of each customer's *last* statement: {", ".join(last_months)}.
 Maximum statements by one customer in one month: {max_per_month}. So every label is measured
-from the same point in time, and a customer with fewer than 13 statements is one whose
-history *starts* later (a newer account), not one who left early.
+from the same point in time, and a customer with fewer than 13 statements has a shorter
+history (a newer account) or skipped a month, never one who left early. Phase 1 EDA counts
+the customers with gaps.
 
 ## Feature groups
 
