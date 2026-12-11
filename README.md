@@ -17,8 +17,12 @@ uv run python -m amex.download           # train.parquet (1.6 GB) + train_labels
 uv run python -m amex.db                 # register DuckDB views over the raw files
 uv run python -m amex.data_dictionary    # reports/data_dictionary.md
 uv run python -m amex.eda                # reports/eda.md tables + reports/figures/eda_*.png
+uv run python -m amex.features --sample-pct 10   # dev run: features for 10% of customers
+uv run python -m amex.features           # all customers: 458,913 x 1,047 columns (~8 min)
+uv run pytest                            # SQL logic tested on a hand-checked toy table
 ```
 
-Findings so far: [data dictionary](reports/data_dictionary.md), [EDA](reports/eda.md).
+Findings so far: [data dictionary](reports/data_dictionary.md), [EDA](reports/eda.md),
+[decision log](docs/decisions.md).
 
 The raw data is never committed (Kaggle's rules forbid redistribution); `data/` is gitignored.

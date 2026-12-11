@@ -13,8 +13,20 @@ paths:
   test_parquet: data/raw/parquet/test.parquet   # optional, unlabelled, later months
   labels_csv: data/raw/labels/train_labels.csv
   duckdb: data/amex.duckdb                # DuckDB catalogue (views over the parquet files)
+  features_dir: data/features             # per-customer feature tables (gitignored)
   reports_dir: reports                    # small, committed outputs (tables, figures)
   figures_dir: reports/figures
+
+features:
+  as_of: "2018-03-31"     # latest statement date in the data = use all history
+  dev_sample_pct: 10      # dev runs use this % of customers (deterministic by customer_ID)
+  # >= 99% missing on the last statement (Phase 1 EDA, reports/eda.md): no usable signal.
+  drop_near_empty: [B_39, D_108, D_110, D_111, D_73, D_87, D_88]
+
+split:                    # customer-level, stratified by target (sql/features/05_split.sql)
+  train: 0.70
+  valid: 0.15
+  test: 0.15
 
 duckdb:
   # Keep DuckDB well under the free RAM on this machine; it spills to disk beyond this.

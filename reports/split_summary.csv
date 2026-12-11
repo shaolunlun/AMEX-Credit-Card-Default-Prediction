@@ -1,0 +1,4 @@
+split,customers,defaulters,default_rate
+train,321240,83180,0.258934
+valid,68836,17824,0.258934
+test,68837,17824,0.258931
