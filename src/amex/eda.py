@@ -4,7 +4,7 @@
 
 Writes aggregate tables to reports/eda/*.csv and charts to reports/figures/*.png.
 Memory: queries stream the parquet file; the largest object held in Python is a
-458,913 x ~170 boolean matrix of missing flags (about 80 MB) for the co-missing heatmap.
+458,913 x 188 boolean matrix of missing flags (about 86 MB) for the co-missing heatmap.
 """
 
 from __future__ import annotations
