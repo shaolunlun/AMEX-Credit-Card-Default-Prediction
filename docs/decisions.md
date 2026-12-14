@@ -11,7 +11,8 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 [Phase 1: EDA in SQL](#phase-1-eda-in-sql) ·
 [Phase 2: feature engineering and split](#phase-2-feature-engineering-and-split) ·
 [Phase 3: metric, baseline and LightGBM](#phase-3-metric-baseline-and-lightgbm) ·
-[Open decisions](#open-decisions-for-phase-4)
+[Phase 4: threshold, test results, stability and SHAP](#phase-4-threshold-test-results-stability-and-shap) ·
+[Open decisions](#open-decisions-for-phase-5)
 
 ---
 
@@ -1049,11 +1050,382 @@ Headline (validation split, 68,836 customers): logistic regression **0.7176**, L
 
 ---
 
-## Open decisions for Phase 4
+## Phase 4: threshold, test results, stability and SHAP
+
+Headline (test split, 68,837 customers, scored once): LightGBM **0.7891** on the Amex metric,
+logistic regression **0.7085**. At a 10:1 cost ratio LightGBM's threshold flags 4.4% of
+customers, catches **68.6%** of defaulters and cuts the expected cost from 171.7 to **86.6**
+per 1,000 customers. Full write-up in `reports/final_evaluation.md`.
+
+### 4.1 Costs: an explicit assumption, 10:1, in `config.yaml`
+
+- **Decision:** two costs, in one money unit:
+  - approving a customer who then defaults (a **missed defaulter**, false negative): **10**;
+  - rejecting a customer who would have paid (a **lost good customer**, false positive): **1**.
+
+  They live in `config.yaml` (`costs:`), with the list of ratios for the sensitivity table
+  (4.4). This settles the first Phase 4 open question.
+- **Why an assumption, and why say so:** the data contains no money. A charged-off card loses
+  roughly its balance; a rejected good customer loses roughly a year of fees and interest
+  margin. 10:1 is a deliberately round ratio in that spirit, not an estimate. Writing it down
+  as a named setting makes three things possible: a reviewer can see it and disagree, a lender
+  can put in its own numbers and rerun one command, and the sensitivity table shows how much
+  the decision depends on it.
+- **Alternative rejected:** a "standard" threshold of 0.5, or one that maximises F1. Both
+  hide a cost ratio inside them (0.5 on real-world probabilities means the two mistakes cost
+  the same) instead of stating it.
+- **Example** (`config.yaml`):
+  ```yaml
+  costs:
+    approve_defaulter: 10   # false negative: model says "low risk", customer defaults
+    reject_good: 1          # false positive: model says "high risk", customer would have paid
+    sensitivity_ratios: [1, 2, 3, 5, 7, 10, 15, 20, 30, 50]
+  ```
+
+### 4.2 Costs counted at the real-world mix; probabilities converted first
+
+- **Decision:** two adjustments, both because Amex kept only 5% of non-defaulters (0.4):
+  1. **Counts:** in the cost calculation every non-defaulter counts **20 times**
+     (`cost_curve()` in `src/amex/threshold.py`), so the cost is for the real population
+     (about 1.7% defaulters), not the sample (25.9%).
+  2. **Probabilities:** the chosen model was trained on the sample without reweighting (3.7),
+     so its probabilities describe a world with 25.9% defaulters. They are converted with the
+     **prior correction** p_pop = p / (p + 20(1 − p)) (`to_population_prob()`).
+- **Why the formula:** Bayes' rule in odds form. Removing 95% of non-defaulters multiplied the
+  odds of default by 20, and nothing else changed (assuming the 5% kept were drawn at random
+  from the non-defaulters). So real odds = sample odds / 20, and p / (p + 20(1 − p)) is the same
+  statement written as a probability. Dividing every customer's odds by the same number keeps
+  their order, so the ranking metrics of Phase 3 are unchanged.
+- **Example:** a sample probability of 0.5 (odds 1) becomes odds 1/20, i.e. p_pop = **1/21**
+  (a test checks this). Toy cost table from `tests/test_threshold.py`, costs 10 : 1:
+
+  | p | 0.9 | 0.8 | 0.3 | 0.1 |
+  |---|---|---|---|---|
+  | y | 1 | 0 | 1 | 0 |
+  | real weight | 1 | 20 | 1 | 20 |
+
+  | Flag | Missed defaulters | Good customers rejected (real) | Cost | Per 1,000 (cost / 42 x 1000) |
+  |---|---|---|---|---|
+  | nobody | 2 | 0 | 20 | 476.19 |
+  | p ≥ 0.9 | 1 | 0 | 10 | **238.10** ← cheapest |
+  | p ≥ 0.8 | 1 | 20 | 30 | 714.29 |
+  | p ≥ 0.3 | 0 | 20 | 20 | 476.19 |
+  | everyone | 0 | 40 | 40 | 952.38 |
+
+  Without the weight of 20, flagging p ≥ 0.8 would cost 10 + 1 = 11 and look nearly as cheap
+  as the best option.
+
+### 4.3 Threshold: the cheapest on validation, with the Bayes threshold as a check
+
+- **Decision:** flag a customer when their real-world default probability is at least
+  **t = 0.097**: the threshold with the lowest cost per 1,000 customers on validation
+  (`best_threshold()`; saved in `reports/threshold.json`). The cost curve tries every distinct
+  score as a cut, and customers with equal scores always get the same decision (tested).
+- **The theory it is checked against:** with **calibrated** probabilities the cheapest rule is
+  known in closed form. Flag when the expected cost of approving is higher than that of
+  rejecting: p x c_fn > (1 − p) x c_fp, i.e. **t\* = c_fp / (c_fp + c_fn) = 1/11 = 0.091**.
+- **Calibration first:** `reports/figures/model_02_calibration_valid.png` puts validation
+  customers into 20 equal-size groups by predicted probability; observed default rates match
+  the predictions closely. That is why t\* is a meaningful benchmark at all.
+- **Why use the empirical threshold and not t\*:** t\* is only right if the probabilities are
+  exactly calibrated. The empirical minimum uses the actual outcomes, so it absorbs small
+  calibration errors. Reporting both is the check: if the conversion (4.2) or calibration
+  were wrong, the two would disagree. They agree at 10:1 (0.097 vs 0.091) and at every ratio
+  in 4.4.
+- **A simulation test:** `test_cheapest_threshold_matches_bayes_when_calibrated` draws 400,000
+  customers with known probabilities, keeps non-defaulters at 5%, and checks that the
+  cheapest threshold lands within 0.01 of 1/11.
+- **Example** (validation, LightGBM, `reports/threshold.json`):
+
+  | | Threshold | Flagged (real mix) | Recall | Precision (real mix) | Cost per 1,000 |
+  |---|---:|---:|---:|---:|---:|
+  | Approve everyone | – | 0% | 0% | – | 171.7 |
+  | **Chosen** | **0.097** | 4.5% | 69.1% | 26.4% | **86.2** |
+
+### 4.4 Sensitivity: how the threshold moves with the cost ratio
+
+- **Decision:** rerun the threshold search for cost ratios 1 to 50 (LightGBM, validation),
+  saved in `reports/threshold_sensitivity.csv` and the right panel of
+  `reports/figures/model_03_cost_threshold.png`.
+- **Why:** the ratio is an assumption (4.1), so the honest output is not one threshold but a
+  table a lender can read off for its own ratio. It doubles as the calibration check of 4.3.
+- **Example:**
+
+  | Missed defaulter : lost good customer | Bayes t\* | Chosen t | Flagged | Defaulters caught | Precision (real mix) |
+  |---:|---:|---:|---:|---:|---:|
+  | 1 : 1 | 0.500 | 0.458 | 0.7% | 28.2% | 71.4% |
+  | 3 : 1 | 0.250 | 0.284 | 1.4% | 41.7% | 52.5% |
+  | 5 : 1 | 0.167 | 0.173 | 2.6% | 55.3% | 37.2% |
+  | **10 : 1** | **0.091** | **0.097** | **4.5%** | **69.1%** | **26.4%** |
+  | 20 : 1 | 0.048 | 0.046 | 7.8% | 82.0% | 18.1% |
+  | 50 : 1 | 0.020 | 0.018 | 13.2% | 91.7% | 12.0% |
+
+  The more a missed defaulter costs, the lower the threshold: more customers flagged, more
+  defaulters caught, and a smaller share of the flagged actually default. The biggest gaps
+  between t and t\* are at the low ratios (e.g. 0.284 vs 0.250 at 3 : 1), where the cut sits
+  among the top 0.7–1.4% of customers and the minimum rests on few of them.
+
+### 4.5 Threshold fixed on validation, applied unchanged to test
+
+- **Decision:** `amex.threshold` reads only validation predictions. `amex.evaluate --split test`
+  reads the thresholds from `reports/threshold.json` and applies them to test as they are.
+  **Each model uses its own validation threshold:** 0.097 for LightGBM, **0.080** for logistic
+  regression.
+- **Why validation:** the threshold is fitted to data, just like the number of boosting
+  rounds. Choosing it on test would make the test cost look better than it would be on new
+  customers.
+- **Why one threshold per model:** the two models' probabilities are calibrated differently, so
+  the same number does not mean the same thing for both. Giving each its own cheapest
+  threshold compares the best each can do.
+- **A guard:** the test run checks that the costs in `config.yaml` are the ones saved in
+  `threshold.json`, and refuses to run otherwise. Without it, editing the costs and running only
+  the test step would report a cost under one assumption with a threshold chosen under another.
+  ```python
+  if thr["costs"] != {"approve_defaulter": c_fn, "reject_good": c_fp}:
+      raise ValueError("costs in config.yaml changed since amex.threshold ran: rerun it first")
+  ```
+- **Example:** the threshold transfers well. LightGBM on validation vs test: recall 69.1% vs
+  68.6%, real-world precision 26.4% vs 26.5%, cost 86.2 vs 86.6 per 1,000.
+
+### 4.6 One test evaluation, with bootstrap CIs
+
+- **Decision:** `final_test()` in `src/amex/evaluate.py` scores the test split **once**, after the
+  model, threshold and costs were fixed, with both models. It reports the Phase 3 metrics (3.9)
+  plus the threshold results, with 95% CIs from 200 bootstrap resamples of test customers.
+  Both models are scored on the same resamples, so the difference between them gets a paired
+  CI (3.8). Results: `reports/test_results.csv`, `reports/test_summary.json`. This settles the
+  second Phase 4 open question.
+- **Why once:** a split only gives an unbiased estimate if no choice was made by looking at
+  it (3.10). Looking at test, changing something, and looking again would turn it into a
+  second validation set. The stability analysis (4.7) and SHAP (4.9) read test afterwards, but
+  only to describe the fixed model; nothing was changed as a result.
+- **Results:**
+
+  | Model | Amex (95% CI) | Gini | Top-4% | ROC-AUC | PR-AUC sample | PR-AUC real mix |
+  |---|---|---:|---:|---:|---:|---:|
+  | Logistic regression | 0.7085 (0.7019–0.7152) | 0.8803 | 0.5367 | 0.9402 | 0.8401 | 0.3079 |
+  | **LightGBM** | **0.7891** (0.7832–0.7956) | 0.9217 | 0.6566 | 0.9608 | 0.8968 | 0.4721 |
+
+  | Model | Threshold | Flagged (real mix) | Recall (95% CI) | Precision real mix (95% CI) | Precision sample | Cost per 1,000 (95% CI) |
+  |---|---:|---:|---|---|---:|---|
+  | Approve everyone | – | 0% | 0% | – | – | 171.7 |
+  | Logistic regression | 0.080 | 5.8% | 63.6% (63.0–64.4%) | 18.8% (18.1–19.4%) | 82.2% | 109.7 (107.5–112.5) |
+  | **LightGBM** | 0.097 | 4.4% | **68.6%** (67.9–69.3%) | **26.5%** (25.6–27.4%) | 87.8% | **86.6** (84.7–88.8) |
+
+  - **Generalisation:** test is close to validation (Amex 0.7891 vs 0.7929; baseline 0.7085 vs
+    0.7176), so the choices made on validation did not overfit it noticeably.
+  - **LightGBM vs baseline:** +0.081 Amex (95% CI 0.075 to 0.087), and **23.1 fewer cost units
+    per 1,000 customers** (95% CI 21.3 to 25.6), while flagging fewer customers and catching
+    more defaulters.
+  - **vs approving everyone:** the expected cost of wrong decisions halves, 171.7 → 86.6.
+
+### 4.7 Stability: rescore test customers as of each earlier month-end
+
+- **Decision:** the as-of-month rescoring planned in 0.8. For each month-end from April 2017 to
+  February 2018 (`config.yaml`, `stability:`), rebuild the **test** customers' features from
+  statements up to that date, score them with the unchanged model, and compare with the same
+  labels (`src/amex/stability.py`). March 2018 reuses the main feature file. Customers with no
+  statement yet by a date are left out of that month. This settles the third Phase 4 open
+  question.
+- **Only test customers, via a new `--split` filter:** `amex.features --split test` adds a
+  third setting to `feature_source` (2.8), `{customer_filter}`, which keeps only that split's
+  customers. Test is 15% of customers, so each rebuild does about 6x less work than a full one.
+  Each of the 11 rebuilds took 23–60 s, against 502 s for the full Phase 2 run (2.10).
+- **Why test only:** these customers played no part in training, and they keep their split at
+  every as-of date because the split never depends on the date (2.11). Rescoring training
+  customers would measure how well the model remembers them.
+- **Example:**
+  ```bash
+  uv run python -m amex.features --as-of 2017-12-31 --split test
+  #   -> data/features/features_asof_2017-12-31_test.parquet
+  uv run python -m amex.stability build   # all 11 earlier month-ends
+  uv run python -m amex.stability score   # metrics per month + reports/stability_by_month.csv
+  ```
+  ```sql
+  WHERE S_2 <= DATE '{as_of}'
+    AND md5_number(customer_ID) % 100 < {sample_pct}
+    AND {customer_filter};   -- TRUE, or customer_ID IN (... WHERE split = 'test')
+  ```
+- **Check:** the March 2018 row reproduces the test result of 4.6 (Amex 0.7891, ROC-AUC 0.9608).
+  Scores per month are saved in `data/predictions/test_asof_<date>.parquet` for Phase 5.
+
+### 4.8 Stability results, and what the decline mixes together
+
+- **Result** (`reports/stability_by_month.csv`; all 12 months in the file):
+
+  | History up to | Months before final | Customers | Default rate | Median statements | Amex | Amex, same 60,315 customers | ROC-AUC |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | 2018-03-31 | 0 | 68,837 | 25.9% | 13 | 0.7891 | 0.8117 | 0.9608 |
+  | 2018-02-28 | 1 | 68,062 | 25.8% | 12 | 0.7662 | 0.7896 | 0.9557 |
+  | 2017-12-31 | 3 | 66,344 | 25.6% | 10 | 0.7308 | 0.7509 | 0.9473 |
+  | 2017-09-30 | 6 | 64,202 | 25.1% | 7 | 0.6905 | 0.7057 | 0.9376 |
+  | 2017-04-30 | 11 | 60,315 | 23.6% | 2 | 0.6362 | 0.6362 | 0.9196 |
+
+  - **Gradual decline,** about 0.014 Amex points a month on average, no sudden drop.
+  - **Mostly in the top 4%:** top-4% capture falls 0.657 → 0.433, the Gini 0.922 → 0.839.
+    ROC-AUC stays at about 0.92 or above. The model still ranks reasonably; it is the very
+    top of the list that gets less sure.
+  - **Recency matters most:** losing just the latest month costs 0.023 Amex points.
+- **The same-customers check:** the customer count grows from 60,315 to 68,837 as newer accounts
+  get their first statement, so the curve could partly reflect a changing mix. The dashed series
+  in `reports/figures/model_04_stability_by_month.png` keeps only the 60,315 customers who already
+  have a statement in April 2017 (and so in every later month). It falls just as steadily
+  (0.8117 → 0.6362), so the decline is not caused by newer accounts.
+- **What the decline confounds:** an earlier as-of date changes three things at once:
+  1. **shorter history:** median 2 statements in April 2017 instead of 13;
+  2. **longer label horizon:** the label still covers the 120 days after March 2018, so it now
+     lies up to a year further ahead, and the future is harder to predict;
+  3. **out-of-distribution features:** the model was trained on 13-month histories; a
+     2-statement customer has `n_statements` = 2, a std from two values and min/max close to
+     the mean, values it rarely saw in training.
+- **What would separate them:** retraining a model at each as-of date (training customers'
+  features rebuilt the same way) removes the third cause, leaving the first two. The horizon
+  cannot be separated from history length with this data: every label is measured from the
+  same date (0.8). So the curve shows how sensitive this model is to the age of its data, not
+  how it would perform on future customers.
+
+### 4.9 SHAP from LightGBM's own TreeSHAP, checked against the `shap` library
+
+- **Decision:** SHAP values from `booster.predict(X, pred_contrib=True)` (`src/amex/explain.py`).
+  Each prediction is split into one contribution per feature, in **log-odds**, so that
+  base value + sum of contributions = the model's raw score. Positive = pushes towards default.
+  This settles the fourth Phase 4 open question.
+- **Why LightGBM's built-in version:** it is the same exact TreeSHAP algorithm as
+  `shap.TreeExplainer`, computed inside LightGBM without a copy of the data.
+- **How we know the values are right:** two checks, and the script stops if either fails:
+  1. **additivity** on 5,000 random test customers: contributions + base value = raw score,
+     maximum error **1e-13** (allowed: 1e-6);
+  2. **an independent implementation:** on 200 of them, the values equal `shap.TreeExplainer`'s,
+     maximum difference **0** (allowed: 1e-4).
+
+  A third, informal check: the direction for P_2_last matches the EDA (lower P_2 = riskier, 1.4).
+- **Why log-odds make the prior correction easy:** the prior correction divides the odds by
+  20 (4.2), which subtracts ln(20) from the log-odds of **every** customer. In the SHAP sum
+  only the base value is the same for everyone, so the correction changes the base value only;
+  every feature's contribution, and so every explanation, is the same on the sample and the
+  real-world scale. On the probability scale this would not hold.
+- **Example** (the dependence panel of `reports/figures/model_05_shap_global.png`): a last P_2
+  near zero or below adds about +1.2 to +1.5 to the log-odds of default; the effect falls
+  steadily as P_2 rises, crosses zero near 0.65, and is flat at about −0.7 above about 0.83.
+
+### 4.10 Global SHAP importance, and why it differs from gain
+
+- **Decision:** global importance = mean |SHAP| per feature over 5,000 random test customers,
+  as a share of the total (`reports/shap_global.csv`), also summed by source feature and by
+  summary type.
+- **Findings:**
+  - **Top 5 features:** P_2_last (7.2% of the total), P_2_min (3.3%), B_1_last (2.0%),
+    D_48_last (1.9%), P_2_mean (1.6%). All of P_2's summaries together: 12.9%.
+  - **Spread out after P_2:** the next source features are D_48 (2.9%), D_39 (2.6%),
+    B_4 (2.5%) and B_1 (2.3%).
+- **Compared with gain importance (3.11):**
+
+  | Summary type | last | mean | min | max | std | last − previous |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Share of **gain** (training) | 52% | 19% | 13% | 8% | 5% | 4% |
+  | Share of mean **\|SHAP\|** (test) | 39% | 17% | 12% | 11% | 11% | 9% |
+
+  The top of the ranking is similar (gain: P_2_last, P_2_min, P_2_mean, D_48_last, B_1_last),
+  but SHAP gives the history summaries (std, max, diff) 1.5 to 2.2 times the share of gain (std 5% → 11%, max 8% → 11%, diff 4% → 9%).
+- **Why they differ:** they measure different things.
+  - **Gain** is the total drop in **training** loss from splits on a feature. A split's gain
+    grows roughly with the **square** of how far it separates the groups, so a few big splits
+    near the top of the trees, mostly on last values like P_2_last, dominate the total.
+  - **Mean |SHAP|** is how far a feature moves the predictions, in log-odds, **averaged over
+    customers**. It is linear, so a feature that moves many customers' scores a little adds up
+    to a sizeable share. History summaries tend to work that way: small adjustments after the
+    last value has done the main split.
+  - Gain is measured on training data, SHAP here on test customers.
+- **Caveat (as in 3.11):** both describe the model, not causes, and both share credit
+  unpredictably between near-duplicate features.
+
+### 4.11 Drivers for the 1,000 highest-risk customers, saved for the dashboard
+
+- **Decision:** for the 1,000 test customers with the highest scores, save each one's top 10
+  drivers (feature, its value, its SHAP value), plus the score, the real-world probability,
+  the actual outcome, the base value and the summed SHAP of all other features, to
+  `data/explain/top_customers_shap.parquet` (gitignored: it holds customer-level rows).
+- **Why:** the dashboard needs "why is this customer flagged?" for individual customers, and
+  computing SHAP inside the app would mean loading the model and features there. The
+  "other features" column makes each customer's bars add up to the full score.
+- **Example:** 99.8% of these 1,000 customers actually defaulted. The top three
+  (`reports/figures/model_06_shap_top_customers.png`) are each driven mainly by a high D_39
+  (a delinquency feature: 94, 93 and 63) and a P_2 at or below zero.
+
+### Problems hit in Phase 4
+
+| Problem | Cause | Fix |
+|---|---|---|
+| In the cost chart (`model_03_cost_threshold.png`) the "approve everyone" label overlapped the logistic regression curve | The label sat where the baseline's cost curve passes close to the dashed "approve everyone" line | Moved the label; found by re-inspecting the chart, as for every chart (1.9) |
+| The top customers' probabilities printed as 1.00 | Their probabilities are close to 1, and two decimals rounded them up | Print 3 decimals |
+| Worry that the stability decline was a **composition effect** | The customer count grows from 60,315 to 68,837 as newer accounts appear, and the default rate rises with it (23.6% → 25.9%) | Added the same-customers series (60,315 customers every month); it falls just as steadily (4.8) |
+| The `shap` library warned that its output for LightGBM binary models changed to a list | Depending on the version, `TreeExplainer.shap_values` returns either one array or a list with one array per class | The check takes `theirs[1]` if it gets a list and the array otherwise, so it works on both |
+
+### Interview questions: Phase 4
+
+1. **"How did you choose the decision threshold?"**
+   From explicit costs, not 0.5. I assumed a missed defaulter costs 10 times a rejected good
+   customer, converted the scores to real-world probabilities, counted costs with each
+   non-defaulter weighted 20, and took the cheapest threshold on validation: 0.097. Theory
+   says a calibrated model's best threshold is 1/11 = 0.091, so the two agreeing is also a
+   check that the probabilities are right. The ratio is a stated assumption, and I show how
+   the threshold moves for ratios 1 to 50.
+
+2. **"Why convert the probabilities before applying the costs?"**
+   The model learned on a sample where 25.9% default, because Amex kept only 5% of
+   non-defaulters. Its 0.5 means 1/21 in the real population: the odds are 20 times too high.
+   The cost trade-off has to use real probabilities, so I divide the odds by 20. It doesn't
+   change the ranking, only where the cut falls.
+
+3. **"What happens to the threshold if a missed default costs 20 times as much?"**
+   It drops to 1/21 in theory; on validation the cheapest is 0.046. The model then flags 7.8%
+   of customers instead of 4.5% and catches 82.0% of defaulters instead of 69.1%, but only
+   18.1% of those flagged actually default, against 26.4%. A lender's own ratio picks a row of
+   the sensitivity table.
+
+4. **"Precision is 87.8% on your data but 26.5% in reality. Which is right?"**
+   Both describe the same decisions. In the sample, non-defaulters were kept at 5%, so each
+   flagged non-defaulter stands for 20 real ones. Out of every 1,000 flagged sample customers,
+   878 default and 122 don't; in reality those 122 are 2,440, so 878 / 3,318 = 26.5%. The
+   real-world figure is what a lender would see. Recall doesn't change, because defaulters
+   weren't subsampled.
+
+5. **"Why did you only touch the test set once?"**
+   Every choice I made on validation (rounds, variant, threshold) fitted it a little. Test is
+   only unbiased if nothing was chosen by looking at it. So everything was fixed first, the
+   test run refuses to start if the costs changed since the threshold was set, and I scored it
+   once. It came out close to validation, 0.7891 vs 0.7929, so the tuning didn't overfit much.
+
+6. **"What does your stability curve show, and what doesn't it show?"**
+   I rebuilt the test customers' features as of each earlier month-end and rescored them
+   against the same labels. The Amex metric falls steadily from 0.789 to 0.636 over 11 months,
+   mostly in the top 4%; the most recent month alone is worth 0.023. It's not a mix effect:
+   the same 60,315 customers show the same trend. But it mixes three causes: shorter history,
+   a label further ahead, and feature values unlike training. It shows sensitivity to data
+   age, not performance on future customers; that needs later labelled data.
+
+7. **"What is SHAP, and how do you know your values are right?"**
+   It splits each prediction into one contribution per feature so they add up exactly to the
+   model's score, using a fair-sharing rule from game theory (Shapley values); for trees it can
+   be computed exactly. I checked that the contributions add up to the raw score (error 1e-13)
+   and that LightGBM's built-in values equal the `shap` library's (difference 0). And the
+   direction for P_2 matches the EDA: lower is riskier.
+
+8. **"Why do SHAP and gain importance rank the summary types differently?"**
+   Gain is the drop in training loss, which grows roughly with the square of a split's effect,
+   so a few big early splits on last values dominate: 52% of gain. Mean |SHAP| is linear and
+   averaged over customers, so features that nudge many predictions a little, like std and
+   diff, add up: the last value gets 39%, std 11% instead of 5%. Neither says what causes
+   default; they describe what this model uses.
+
+---
+
+## Open decisions for Phase 5
 
 | Question | Proposal | Status |
 |---|---|---|
-| Cost assumptions for the decision threshold | Two costs, a missed defaulter and a wrongly declined good customer, stored in `config.yaml`. Costs are applied at the **real-world mix** (non-defaulters weighted 20). The chosen model was trained without reweighting, so its scores are first converted with the prior correction **p_pop = p / (p + 20(1 − p))** (non-defaulters were sampled at 5%, so the real odds are the sample odds / 20). The threshold is chosen on validation | Default set in Phase 4: approving a defaulter costs 10, rejecting a good customer 1 (`config.yaml`), with sensitivity over ratios 1–50 |
-| Final evaluation | Score the test split **once**, with the chosen LightGBM, the baseline and the threshold fixed on validation; report the same metrics as 3.9 with bootstrap CIs | Proposed |
-| Stability across statement months | As-of-month rescoring (0.8): rebuild features with `uv run python -m amex.features --as-of <date>` for each month; customers keep their split (2.11), so only test customers are rescored, against the same labels | Proposed |
-| Explanations | SHAP: global (which features matter, and in which direction) and per customer for the highest-risk customers. Computed on a sample of customers to keep memory within limits | Proposed |
+| PSI definition and binning | PSI = Σ (a_i − e_i) x ln(a_i / e_i) over bins, where e_i is the reference period's share of customers in bin i and a_i the comparison period's. Bins = **deciles of the reference distribution**, fixed once on the reference period and reused for every comparison (so the reference has 10% in each). Missing values get their own bin, since missingness carries signal (1.7). A small **epsilon** replaces empty bins so the log stays finite | Proposed |
+| Reference period | **Training customers as of 2018-03-31** (what the model learned from; the file already exists), or the **earliest as-of month** of the test customers | Open: training as of 2018-03-31 is the more standard choice |
+| Comparison periods | (1) The test customers' as-of months from Phase 4 (features and scores already saved). Caveat: these mix drift with shorter histories (4.8). (2) Kaggle's unlabelled `test.parquet`, later months (0.4): genuine later data, but it needs features built on `test.parquet` with the same SQL | Proposed |
+| Which features | The top SHAP features **P_2_last, P_2_min, B_1_last, D_48_last, P_2_mean**, plus the **model score** itself | Proposed |
+| Alert thresholds | Common rule of thumb: PSI **< 0.1** stable, **0.1–0.25** moderate shift, **> 0.25** significant shift | Proposed |

@@ -65,7 +65,7 @@ more defaulters are caught, and a smaller share of the flagged customers actuall
 |---|---:|---:|---:|---:|---:|---|
 | Approve everyone | – | 0% | 0% | – | – | 171.7 |
 | Logistic regression | 0.080 | 5.8% | 63.6% | 18.8% | 82.2% | 109.7 (107.5–112.5) |
-| **LightGBM** | 0.097 | 4.5% | **68.6%** | **26.5%** | 87.8% | **86.6** (84.7–88.8) |
+| **LightGBM** | 0.097 | 4.4% | **68.6%** | **26.5%** | 87.8% | **86.6** (84.7–88.8) |
 
 - **Generalisation:** the test results are close to validation (Amex 0.7891 vs 0.7929), so
   tuning on validation did not overfit it noticeably.
