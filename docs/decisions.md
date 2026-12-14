@@ -14,7 +14,8 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 [Phase 4: threshold, test results, stability and SHAP](#phase-4-threshold-test-results-stability-and-shap) ·
 [Phase 5: drift monitoring with PSI](#phase-5-drift-monitoring-with-psi) ·
 [Phase 6: Streamlit dashboard](#phase-6-streamlit-dashboard) ·
-[Open decisions](#open-decisions-for-phase-7)
+[Phase 7: README, cleanup and resume bullets](#phase-7-readme-cleanup-and-resume-bullets) ·
+[Possible next steps](#possible-next-steps)
 
 ---
 
@@ -1970,7 +1971,7 @@ Phase 4 test results, and a headless run of the whole app is part of the test su
 
 - **Decision:** a `select_slider` whose options come from `dashboard.threshold_options()`:
   160 values spaced evenly on a log scale from 0.005 to 0.6, rounded to 3 significant figures,
-  plus the chosen threshold (161 in all). It starts at the chosen 0.097. A radio button picks
+  plus the chosen threshold (161 in all). It starts at the chosen threshold, 0.0968 to 3 significant figures (displayed as 0.097). A radio button picks
   test or validation customers. Five numbers update with it:
   1. **customers flagged**, at the real-world mix (non-defaulters x 20);
   2. **recall**, the share of all defaulters flagged;
@@ -1996,7 +1997,7 @@ Phase 4 test results, and a headless run of the whole app is part of the test su
   | | Threshold | Flagged | Recall | Precision real mix (sample) | Cost per 1,000 |
   |---|---:|---:|---:|---:|---:|
   | Approve everyone | – | 0% | 0% | – | 171.7 |
-  | Slider at the chosen value | 0.097 | 4.4% | 68.6% | 26.5% (87.8%) | 86.6 (+0.3 vs cheapest) |
+  | Slider at the chosen value | 0.0968 (shown as 0.097) | 4.4% | 68.6% | 26.5% (87.8%) | 86.6 (+0.3 vs cheapest) |
   | Cheapest on test | 0.087 | | | | 86.3 |
 
   The chosen threshold, fixed on validation, costs only 0.3 per 1,000 more than the best
@@ -2015,7 +2016,7 @@ Phase 4 test results, and a headless run of the whole app is part of the test su
   the calibration check of 4.3, live: if the two disagree badly at some ratio, the
   probabilities are not to be trusted there.
 - **Example** (test, costs 20 : 1): cheapest threshold **0.047**, Bayes **0.048**. Leaving the
-  slider at 0.097 now costs 140.5 per 1,000 against 126.8 at the cheapest threshold, and
+  slider at 0.0968 (shown as 0.097) now costs 140.5 per 1,000 against 126.8 at the cheapest threshold, and
   approving everyone costs 343.4. The headline tile still shows the cost at 10 : 1 and says so
   in its label (problems table).
 
@@ -2128,11 +2129,345 @@ Phase 4 test results, and a headless run of the whole app is part of the test su
 
 ---
 
-## Open decisions for Phase 7
+## Phase 7: README, cleanup and resume bullets
 
-| Question | Proposal | Status |
+Headline: `README.md` is rewritten for a reader with two minutes. It opens with the test-set
+result (Amex metric 0.789 against 0.709 for the baseline; 68.6% of defaulters caught; cost
+per 1,000 customers 86.6 against 109.7 and 171.7), then the problem, data, approach, a
+results table with bootstrap CIs, findings, limitations, how to run and the repository layout.
+The code passes `ruff check` on rules F, E9 and B, two unused helpers are gone, the dashboard
+now checks for `test_summary.json` at startup like every other file it reads, and 40 tests
+pass. A full run from a fresh clone was
+**not** done in this phase (7.8).
+
+### 7.1 README order and audience: headline numbers first
+
+- **Decision:** the README is written for a recruiter or hiring manager first and a person
+  who will run the code second. Order:
+  1. one paragraph on what the project is, then a **headline** paragraph of test numbers;
+  2. the problem (default = balance unpaid within 120 days of the latest statement; two
+     kinds of mistake with different costs);
+  3. the data (statements, customers, fields, the 25.9% sample rate against about 1.7% in
+     the real world);
+  4. the approach in five numbered steps (SQL features, split, baseline then LightGBM,
+     threshold from costs, explain and monitor);
+  5. the results table, with the findings as bullets under it, and two figures;
+  6. the dashboard, limitations, how to run, and the repository layout.
+
+  Details stay in `reports/` and in this log, linked under "Full write-ups". This settles the
+  first Phase 7 open question.
+- **Why:** a reader who stops after the first screen should still know what was built and
+  how well it works. "Does it work, and by how much?" is answered by numbers, so they come
+  first. The run commands matter only to someone who has already decided to clone the
+  repository, so they go near the end. Every model-performance number in the README is from
+  the test set, so the headline and the table cannot disagree.
+- **Example** (the headline paragraph): LightGBM **0.789** on the Amex metric against
+  **0.709** (difference +0.081, 95% CI 0.075–0.087); at the 10:1 threshold it flags **4.4%**
+  of customers and catches **68.6%** of defaulters; expected cost per 1,000 customers falls
+  from 171.7 (approve everyone) and 109.7 (baseline) to **86.6**.
+
+### 7.2 Results table: test set only, both models, CIs on the Amex metric and cost
+
+- **Decision:**
+  - **Test set only:** 68,837 customers, evaluated once after every choice was made on
+    validation (4.6). The validation comparison, including the three imbalance variants,
+    stays in `reports/models.md` and is linked, not copied. This changes the proposal, which
+    put validation and test Amex in the same table.
+  - **Both models side by side,** ten rows from `reports/test_results.csv`: Amex metric,
+    Gini, top-4% capture, ROC-AUC, PR-AUC at the real-world rate, threshold, share flagged,
+    recall, real-world precision, and cost per 1,000.
+  - **95% bootstrap CIs (200 resamples) on two rows only:** the Amex metric and cost per
+    1,000. The CIs of the *differences* (+0.081 Amex; −23.1 cost) are in the text below.
+  - **No accuracy.**
+- **Why:**
+  - **Test, not validation:** validation chose the number of boosting rounds, the imbalance
+    variant and the threshold, so its numbers are slightly optimistic (LightGBM Amex 0.7929
+    on validation, 0.7891 on test). Two sets of numbers in one table invite the reader to
+    quote the better one.
+  - **CIs on two rows:** the claims rest on two things, the ranking (Amex metric) and the
+    business result (cost). `test_results.csv` has CIs for every row, but ten pairs of
+    brackets would make the table hard to read.
+  - **No accuracy:** at the real-world default rate of about 1.7%, approving everyone is
+    right for about 98% of customers (74% on the sample; `reports/models.md`). A metric that
+    gives doing nothing a high score says nothing about the model.
+- **Example** (four of the ten rows):
+
+  | Metric | Logistic regression | LightGBM |
+  |---|---|---|
+  | Amex metric | 0.709 [0.702–0.715] | **0.789** [0.783–0.796] |
+  | ROC-AUC | 0.940 | 0.961 |
+  | Recall: defaulters caught | 63.6% | 68.6% |
+  | Expected cost per 1,000 (approve everyone: 171.7) | 109.7 [107.5–112.5] | **86.6** [84.7–88.8] |
+
+### 7.3 Precision: the real-world figure, the sample figure, and the multiple of the base rate
+
+- **Decision:** the table shows precision at the real-world default rate, **26.5%** (18.8%
+  for the baseline). A bullet under the table explains it: 26.5% of flagged customers
+  default against 1.7% of all customers, **15 times the base rate**, and on Kaggle's sample
+  the same rule gives **87.8%**.
+- **Why:**
+  - **26.5% on its own looks bad.** It reads as "three in four flagged customers would have
+    paid". But defaults are rare: in a real portfolio every flagged good customer counts 20
+    times as much as in the sample (4.2). The real-world figure is what a lender would see, so
+    it goes in the table.
+  - **The sample figure** explains why other write-ups on this competition quote much higher
+    precision: they measure it on the sample, where non-defaulters were cut to 5%.
+  - **The multiple** says what the number means: a flagged customer is about 15 times as
+    likely to default as a customer picked at random.
+- **Example** (per 1,000 real-world customers, from the rounded table values): about 17
+  defaulters in all. The model flags 4.4%, i.e. 44 customers, of whom 26.5%, about 12, are
+  defaulters; that is 68.6% of the 17. The cost adds up: about 5.4 missed defaulters x 10 +
+  about 32.7 wrongly flagged x 1 = **86.6**.
+
+### 7.4 Limitations: six, each saying what the numbers cannot be used for
+
+- **Decision:** the README lists:
+  1. **The costs are assumptions.** 10:1 is illustrative; the sensitivity table (4.4) and the
+     dashboard show how the decision moves with it.
+  2. **One labelled period.** All labels are for customers observed up to March 2018; the test
+     set measures new *customers* from the same period, not future months. For later months
+     PSI shows that inputs moved, not whether accuracy fell.
+  3. **This test split is not the Kaggle leaderboard.** It is a held-out 15% of the labelled
+     training file, so 0.789 cannot be compared with leaderboard scores.
+  4. **Anonymised features.** The explanations show *which* fields matter, not *why* in
+     business terms.
+  5. **SHAP explains the model, not causes.**
+  6. **Not production-ready:** no versioned models, drift alerts, audit trail, or reason codes
+     that meet adverse-action rules.
+
+  This changes the proposal: "drift only on 10% samples" was dropped from the README (it stays
+  in `reports/drift.md`), and 3, 4 and 6 were added.
+- **Why:**
+  - **Name them before a reviewer does.** Each of these is something an interviewer could
+    raise as a criticism. Stated up front, with what it means for the numbers, it shows the
+    limits are understood.
+  - **The 10% sample was not a real limit.** At about 46,000 customers per group, sampling
+    noise in PSI is about 0.001 (`reports/drift.md`), far below every value the conclusions rest on.
+  - **The leaderboard point prevents a wrong comparison.** Someone who knows the competition
+    will compare 0.789 with the leaderboard. The numbers are on different customers, and
+    `test.parquet` has no labels, so they cannot be compared.
+- **Example:** limitation 2 and the stability result go together. The 0.789 is for customers
+  with a full year of history at the same date as training; with statements only up to April
+  2017 the same customers score 0.636 (4.8). Neither number says how the model does on 2019
+  customers.
+
+### 7.5 Lint with ruff: rules F, E9 and B only
+
+- **Decision:** run `ruff check` with three rule sets, and fix everything it finds:
+  - **F** (Pyflakes): unused imports, undefined names;
+  - **E9**: syntax errors and files that cannot be read;
+  - **B** (flake8-bugbear): patterns that are often bugs, such as `zip()` without `strict`
+    (B905) and a loop variable that is never used (B007).
+
+  Ruff is not added to the project's dependencies; it was a one-off check. Changes:
+
+  | Change | Where | Found by |
+  |---|---|---|
+  | Unused import `Path` removed | `db.py` | F401 |
+  | Unused import `GROUPS` removed | `eda.py` | F401 |
+  | Unused helpers `files_present()` and `report_link()` removed | `dashboard.py` | Phase 6 review (ruff does not flag unused functions) |
+  | Import `Path` removed, unused once `report_link()` was gone | `dashboard.py` | F401 |
+  | `zip(..., strict=True)` or `strict=False` with a comment (7.6) | app, `drift.py`, `eda.py`, `explain.py`, two test files | B905 |
+  | Unused loop variable `cid` renamed `_` | `explain.plot_customers()` | B007 |
+  | `import json` moved from inside `main()` to the top of the module | `explain.py` | Phase 6 review |
+- **Why these rules and not style rules:** F, E9 and B find code that is wrong or likely to
+  be wrong. Style rules such as line length would flag 555 lines in `src/`, `app/` and
+  `tests/` that are longer than 88 characters (the longest is 157). Rewrapping them would be a
+  large change that alters no behaviour and hides the few changes that matter.
+- **Ruff's import wrapping was reverted** (problems table): it rewrapped import lists to 88
+  characters, which did not match the rest of the code.
+- **Example** (`src/amex/explain.py`): `groupby` yields (key, table) pairs and only the table
+  is used, so the key is named `_` to say so:
+  ```python
+  for ax, (_, d) in zip(axes, list(drivers.groupby("risk_rank"))[:n], strict=True):
+  ```
+
+### 7.6 `zip(strict=True)` where lengths must match; `strict=False` with a comment where they may not
+
+- **Decision:**
+  - **`strict=True`** wherever two sequences describe the same items, for example the
+    1,500 chosen customers and their group labels in `explain.py`, feature names and their
+    values for chart labels, and the scores and labels in the naive metric in
+    `tests/test_metric.py`.
+  - **`strict=False` plus a comment** where a shorter sequence is intended: the 2 x 3 subplot
+    grids in `eda.py` (`# grid may have spare axes`) and the colour list in
+    `drift.plot_statement_months()` (`# colours run out after 8 series`).
+- **Why:** plain `zip()` stops at the shorter input without a word. If the customer list and
+  the group list ever differed in length, the SHAP file would quietly lose customers at the
+  end. `strict=True` turns that into a `ValueError` at the point of the mistake. Where a
+  shorter input is expected, `strict=False` with a comment tells the next reader (and ruff)
+  that it is deliberate.
+- **Example:**
+  ```python
+  for r, (i, grp) in enumerate(zip(chosen, groups, strict=True)):   # must match
+  for ax, f in zip(axes.flat, features, strict=False):  # grid may have spare axes
+  ```
+  The palette limit has a cost worth knowing: a panel with more features than colours would
+  silently drop the extra lines. With the eight features in the statement-month file, every
+  line gets a colour.
+
+### 7.7 The dashboard checks every file it reads; no data or customer IDs in git
+
+- **Decision:**
+  - `reports/test_summary.json` is added to `REQUIRED` in `dashboard.py`, next to the command
+    that writes it, `uv run python -m amex.evaluate --split test` (6.1).
+  - Tracked files were checked for data. Nothing under `data/` or `models/` is tracked, and no
+    `.parquet` file. Customer IDs are 64-character hexadecimal strings, so every tracked file
+    was searched for one: the only matches are package hashes in `uv.lock`. The tracked CSVs
+    in `reports/` are aggregates.
+- **Why:**
+  - **`REQUIRED`:** `headline()` reads `test_summary.json` for the tiles. Without it in the
+    list, a missing file would crash the app with a `FileNotFoundError` instead of showing the
+    command to run, which is what 6.1 was built to prevent. The gap was found by the Phase 6
+    decision-log review.
+  - **No data:** Kaggle's rules forbid redistributing the data (0.7), and a customer ID is a
+    row of that data. The dashboard shows IDs, but reads them from `data/`, which
+    `.gitignore` excludes.
+- **Example:**
+  ```python
+  path("reports_dir") / "test_summary.json": "uv run python -m amex.evaluate --split test",
+  ```
+
+### 7.8 Fresh-clone check: not rerun end to end
+
+- **Decision:** the proposal was to run every stage in README order from a fresh clone. That
+  was **not done in Phase 7**. Instead:
+  1. every file the dashboard reads is listed in `REQUIRED` with the command that produces it
+     (7.7), so on a fresh clone the app names what to run instead of crashing;
+  2. all 40 tests pass, and the dashboard tests skip, not fail, when the outputs are missing
+     (6.10);
+  3. the README lists the stages in dependency order, each reading the outputs of earlier
+     ones. For example `amex.threshold` writes `threshold.json`, which
+     `amex.evaluate --split test` and `amex.explain` read, so it comes before both.
+- **Why:** a full run means downloading about 5 GB (`train.parquet` 1.6 GB, Kaggle's later
+  months 3.3 GB) and hours of compute. Every stage was run on this machine during Phases 0–6,
+  and the saved outputs the dashboard and tests use come from those runs.
+- **What this does not rule out:** a dependency that exists only on this machine, such as a
+  file left over from an earlier run that no stage in the README produces any more. A fresh
+  run would catch that; it is the first item in the next steps.
+
+### 7.9 Two resume bullets, every number traced to a file
+
+- **Decision:** the bullets, verbatim:
+  1. "Built an end-to-end credit default model on 5.5M American Express card statements
+     (458,913 customers): engineered 1,044 per-customer features in DuckDB SQL with window
+     functions and trained LightGBM, which beat a logistic-regression baseline on customers
+     held out from training (Amex metric 0.789 vs 0.709, ROC-AUC 0.961 vs 0.940)."
+  2. "Set the decision threshold from a 10:1 misclassification-cost ratio, flagging 4.4% of
+     customers to catch 68.6% of defaulters and cutting expected cost per 1,000 customers by
+     21% vs the baseline (86.6 vs 109.7); explained scores with SHAP, monitored drift with PSI
+     through Oct 2019, and shipped both in a Streamlit dashboard."
+
+  Where each number comes from:
+
+  | Number | File | Value there |
+  |---|---|---|
+  | 5.5M statements | `reports/data_dictionary.md` | 5,531,451 |
+  | 458,913 customers | `reports/split_summary.csv` | 321,240 + 68,836 + 68,837 |
+  | 1,044 features | `reports/models.md` | 1,044 |
+  | Amex 0.789 vs 0.709 | `reports/test_results.csv`, `amex` | 0.78913 vs 0.70850 |
+  | ROC-AUC 0.961 vs 0.940 | `reports/test_results.csv`, `roc_auc` | 0.96084 vs 0.94016 |
+  | 10:1 | `reports/test_summary.json`, `costs` (from `config.yaml`) | 10.0 and 1.0 |
+  | 4.4% flagged | `reports/test_results.csv`, `flag_rate` (LightGBM) | 0.04445 |
+  | 68.6% of defaulters | `reports/test_results.csv`, `recall` (LightGBM) | 0.68582 |
+  | 21% | `reports/test_summary.json`, `lgbm_minus_logreg.cost_per_1000`, over the baseline's cost | 23.12 / 109.74 = 0.211 |
+  | 86.6 vs 109.7 | `reports/test_results.csv`, `cost_per_1000` | 86.62112 vs 109.74064 |
+  | Oct 2019 | `reports/drift.md` | Kaggle test group with last statement October 2019 |
+
+  This replaces the proposed bullets.
+- **Why:**
+  - **Against the baseline, not against approving everyone.** The proposal said the model
+    "halves" cost against approving everyone (86.6 vs 171.7). Any sensible model beats doing
+    nothing; the 21% against a reasonable baseline is what LightGBM itself adds, and its CI
+    (difference 21.3 to 25.6 per 1,000) excludes zero.
+  - **ROC-AUC next to the Amex metric:** a screener knows ROC-AUC; the Amex metric is specific
+    to this competition.
+  - **"Customers held out from training"** instead of "test set", so the bullet says what kind
+    of hold-out it is. It is a split by customer, not by time (7.4).
+  - **Scale and tools first** (5.5M statements, DuckDB SQL, window functions, LightGBM),
+    because that is what a screener scans for; the second bullet shows the business decision
+    and what was built around the model.
+  - **Every number traceable,** so any of them can be defended in an interview from a file.
+
+### Problems hit in Phase 7
+
+| Problem | Cause | Fix |
 |---|---|---|
-| README for a recruiter | Rewrite the top of `README.md` for someone with two minutes: **problem** (predict card default within 120 days of the last statement), **data** (458,913 labelled customers, 5.5M monthly statements, non-defaulters subsampled to 5%), **approach** (DuckDB SQL features, logistic regression baseline, LightGBM, cost-based threshold, SHAP, PSI, dashboard), **results table** from `reports/test_results.csv` and `reports/models.md` (below), **limitations** (assumed costs, labels only up to March 2018, SHAP is not causal, drift only on 10% samples), **how to run** (the existing command list) | Proposed |
-| Results table | Logistic regression vs LightGBM: validation Amex 0.7176 vs 0.7929; test Amex 0.7085 vs **0.7891**, ROC-AUC 0.9402 vs 0.9608; at each model's validation threshold (10 : 1) recall 63.6% vs **68.6%**, real-world precision 18.8% vs 26.5%, cost per 1,000 109.7 vs **86.6** (approve everyone 171.7). LightGBM minus baseline: +0.081 Amex (95% CI 0.075 to 0.087) | Proposed |
-| Final tests and cleanup | Remove unused helpers (`files_present()` and `report_link()` in `dashboard.py` are never called); add `test_summary.json` to `REQUIRED`, since `headline()` reads it; move the `import json` inside `explain.main()` to the top; check that every stage runs in README order from a fresh clone (`uv sync` → … → `pytest`), and that the dashboard tests skip cleanly without data | Proposed |
-| Two resume bullets | Only real numbers, e.g. (1) "Built a credit-default model on 458,913 Amex customers (5.5M statements) with DuckDB SQL features and LightGBM: Amex metric 0.789 on held-out test vs 0.709 for a logistic-regression baseline; a cost-based threshold catches 68.6% of defaulters and halves expected cost against approving everyone (86.6 vs 171.7 per 1,000 customers)." (2) "Added SHAP explanations, PSI drift monitoring on later unlabelled data (traced a 0.066 score shift to one field filled in from June 2019; 0.005 without it) and a tested Streamlit dashboard whose numbers are checked against the report." | Proposed |
+| The 20:1 example in the Phase 6 log was first written as 140.6 per 1,000 | 140.6 is the cost at the exact threshold, 0.09683 (140.57). The slider's option is the threshold to 3 significant figures, 0.0968, which gives 140.53 (0.097 would give 140.55); the app shows 140.5 | Corrected to 140.5 in 6.8, the number a user of the slider sees |
+| Ruff's isort-style import formatting rewrapped import lists to 88 characters | Ruff's default line length is 88; the project's lines are longer (7.5) | Reverted the wrapping; kept only the rule fixes |
+| The README's B_29 sentence was first drafted as "filled in from mid-2019" | Too vague: it said neither how much was missing before nor from which month | Made precise from `reports/drift.md`: missing on 92–94% of statements in every month up to May 2019, present on every statement from June 2019 (the README says "over 90%") |
+| The headline tiles read `test_summary.json` without the startup check | `REQUIRED` listed the other nine files but not this one | Added to `REQUIRED` (7.7); found by the Phase 6 decision-log review |
+
+### Interview questions: Phase 7
+
+1. **"Walk me through the project in two minutes."**
+   The task is to predict whether an Amex card customer will default within 120 days of their
+   latest statement. The data is 5.5 million monthly statements for 458,913 customers. I
+   built 1,044 features per customer in DuckDB SQL, such as the last value, the mean and the
+   change from the previous month of each field, and split by customer 70/15/15. A logistic
+   regression baseline scored 0.709 on the competition metric on the held-out test customers;
+   LightGBM scored 0.789. I then set the decision threshold from an assumed 10:1 cost ratio,
+   after correcting the probabilities back to the real-world default rate: the model flags
+   4.4% of customers and catches 68.6% of defaulters, at an expected cost 21% below the
+   baseline's. SHAP shows what drives each score, PSI shows the inputs and score stay stable
+   through October 2019 apart from one explained data change, and a Streamlit dashboard
+   puts it together.
+
+2. **"Why didn't you report accuracy?"**
+   Because doing nothing scores well on it. In the real population about 1.7% of customers
+   default, so approving everyone is right about 98% of the time. Accuracy also counts both
+   mistakes as equal, when a missed defaulter costs ten times a wrongly rejected customer
+   here. I report ranking metrics (Amex metric, ROC-AUC), recall and precision at the chosen
+   threshold, and expected cost, which uses the costs directly.
+
+3. **"Your precision is only 26.5%. Isn't that bad?"**
+   It is measured at the real-world mix, where defaulters are 1.7% of customers, so it is 15
+   times the base rate. On Kaggle's sample, with fewer non-defaulters, the same rule gives
+   87.8%. The real question is whether flagging these customers pays: with a 10:1 cost ratio
+   it pays to flag anyone whose default probability is above 1/11, about 9%, if the
+   probabilities are calibrated, and every flagged customer is above the 0.097 threshold.
+   Raising the threshold would raise precision but miss more defaulters, and the cost curve
+   says that would cost more.
+
+4. **"What would you do differently with more time?"**
+   Validate out of time: train on earlier months and test on later ones, if later labels were
+   available, because my test split measures new customers from the same period, not the
+   future. Round noisy fields like R_1 before training, since many of the model's R_1 splits
+   fall in a noise band that disappears in the later data. Add a data contract on the feature
+   pipeline, a hyperparameter search (I used one setting and tuned only the number of rounds),
+   and a calibration check per month. And run the whole pipeline once from a fresh clone.
+
+5. **"How would you know the model is still working in 2020?"**
+   Labels arrive late: a default is only known 120 days after the statement. So in the
+   meantime I'd watch PSI on the score and on every input each scoring run, not only the top
+   features, because the biggest shifts here were in minor fields. I'd alert below the usual
+   0.25: the October 2019 score shift was 0.066, real, and caused by one field changing how it
+   was filled. I'd check incoming data against a contract to catch pipeline changes like that
+   before scoring. Once labels arrive, I'd recompute the Amex metric, recall at the threshold
+   and calibration for each month, and compare with the test results.
+
+---
+
+## Possible next steps
+
+Not open decisions: the project is complete. These are the things worth doing next, roughly in
+order of value.
+
+- **A fresh-clone run** of every stage in README order, at least on a 10% sample
+  (`--sample-pct 10`), to confirm nothing depends on files left on this machine (7.8).
+- **Out-of-time validation,** if labels for later months were available: train on earlier
+  statement months and test on later ones. Today's test set measures new customers from the
+  same period (7.4).
+- **Round noisy fields like R_1 before training,** so the model cannot split on noise that
+  disappears in later data (187 of its 352 R_1 splits fall in the 0–0.01 noise band; 5.9).
+- **A data contract on the feature pipeline:** expected types, ranges and missing rates per
+  field, checked before scoring. It would have caught B_29's change in missing rate and
+  D_59's new type and range (5.9) without PSI, and possibly R_1's lost noise.
+- **Model and data version stamps, and drift alerts:** the model version and data date on
+  every output and dashboard page; PSI on the score and all inputs each run, with an alert
+  level set below 0.25 for the score.
+- **A hyperparameter search** on validation (for example over leaves, learning rate and
+  feature fraction), keeping the test set untouched.
+- **A calibration check per month:** predicted against observed default rate for each
+  statement month or as-of month, to see whether the real-world probabilities, and so the
+  cost-based threshold, hold when histories are shorter (4.8).
