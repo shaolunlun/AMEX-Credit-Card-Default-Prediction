@@ -24,6 +24,7 @@ Outputs:
 
 from __future__ import annotations
 
+import json
 import re
 
 import lightgbm as lgb
@@ -92,7 +93,6 @@ def main() -> None:
 
     # 3. Per-customer drivers: the highest-risk test customers, plus the customers closest to
     #    the decision threshold, where drivers pull both ways and the decision is uncertain.
-    import json
 
     t = json.loads((path("reports_dir") / "threshold.json").read_text())["threshold"]
     order_all = np.argsort(-score, kind="stable")
@@ -105,7 +105,7 @@ def main() -> None:
     groups = ["highest risk"] * len(top) + ["near threshold"] * len(near)
     sv_c, base_c = shap_values(booster, te.X[chosen])
     rows = []
-    for r, (i, grp) in enumerate(zip(chosen, groups)):
+    for r, (i, grp) in enumerate(zip(chosen, groups, strict=True)):
         order = np.argsort(-np.abs(sv_c[r]))[:DRIVERS_PER_CUSTOMER]
         for k, j in enumerate(order):
             rows.append({"customer_ID": te.customer_ID[i], "group": grp, "risk_rank": int(global_rank[i]),
@@ -139,7 +139,7 @@ def plot_global(g: pd.DataFrame, dep: pd.DataFrame, top_feature: str) -> str:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4.6), gridspec_kw={"width_ratios": [1.1, 1]})
     t = g.head(15).iloc[::-1]
     ax1.barh(t.feature, t.mean_abs_shap, color=SERIES[0], height=0.65)
-    for yv, (v, sh) in enumerate(zip(t.mean_abs_shap, t.share)):
+    for yv, (v, sh) in enumerate(zip(t.mean_abs_shap, t.share, strict=True)):
         ax1.text(v, yv, f"  {sh:.1%}", va="center", fontsize=7.5, color=INK_2)
     ax1.set(title="Top 15 features by mean |SHAP|", xlabel="Mean |SHAP| (log-odds)")
     ax1.grid(axis="y", visible=False)
@@ -167,10 +167,10 @@ def plot_customers(drivers: pd.DataFrame, n: int = 3, k: int = 8) -> str:
 
     apply_style()
     fig, axes = plt.subplots(1, n, figsize=(4 * n, 3.9), sharex=True)
-    for ax, (cid, d) in zip(axes, list(drivers.groupby("risk_rank"))[:n]):
+    for ax, (_, d) in zip(axes, list(drivers.groupby("risk_rank"))[:n], strict=True):
         d = d.sort_values("driver_rank").head(k).iloc[::-1]
         colors = [SERIES[1] if v > 0 else SERIES[0] for v in d.shap]
-        labels = [f"{f} = {v:.3g}" if np.isfinite(v) else f"{f} = missing" for f, v in zip(d.feature, d.value)]
+        labels = [f"{f} = {v:.3g}" if np.isfinite(v) else f"{f} = missing" for f, v in zip(d.feature, d.value, strict=True)]
         ax.barh(labels, d.shap, color=colors, height=0.65)
         ax.axvline(0, color="#c2c2c2", lw=1)
         ax.grid(axis="y", visible=False)

@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import duckdb
 
 from amex.config import ROOT, load_config, path

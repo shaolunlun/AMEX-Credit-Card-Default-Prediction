@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -26,6 +25,7 @@ REQUIRED = {
     SHAP_FILE: "uv run python -m amex.explain",
     path("reports_dir") / "threshold.json": "uv run python -m amex.threshold",
     path("reports_dir") / "test_results.csv": "uv run python -m amex.evaluate --split test",
+    path("reports_dir") / "test_summary.json": "uv run python -m amex.evaluate --split test",
     path("reports_dir") / "drift_statement_months.csv": "uv run python -m amex.drift",
     path("reports_dir") / "drift_customers.csv": "uv run python -m amex.drift",
     path("reports_dir") / "drift_all_inputs.csv": "uv run python -m amex.drift",
@@ -148,11 +148,3 @@ def drift_tables() -> dict[str, pd.DataFrame | dict]:
             "customers": pd.read_csv(r / "drift_customers.csv"),
             "inputs": pd.read_csv(r / "drift_all_inputs.csv"),
             "checks": json.loads((r / "drift_checks.json").read_text())}
-
-
-def files_present() -> bool:
-    return not missing_files()
-
-
-def report_link(name: str) -> Path:
-    return path("reports_dir") / name

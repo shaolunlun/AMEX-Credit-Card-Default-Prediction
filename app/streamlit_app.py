@@ -129,7 +129,7 @@ with tab_cust:
         st.subheader(f"Why customer {pick.customer_ID[:12]}… scores {pick.p_default_real:.3f}")
         st.caption("Select a row on the left. Bars are SHAP values in log-odds: how much each input moved this "
                    "customer's score from the average customer's. Orange pushes towards default, blue away from it.")
-        d = d.assign(label=[f"{f} = {'missing' if not np.isfinite(v) else f'{v:.3g}'}" for f, v in zip(d.feature, d.value)])
+        d = d.assign(label=[f"{f} = {'missing' if not np.isfinite(v) else f'{v:.3g}'}" for f, v in zip(d.feature, d.value, strict=True)])
         bars = alt.Chart(d).mark_bar(cornerRadiusEnd=3, height=18).encode(
             x=alt.X("shap:Q", title="SHAP (log-odds)"),
             y=alt.Y("label:N", sort=None, title=None),

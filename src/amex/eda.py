@@ -34,7 +34,7 @@ from amex.plotting import (
     caption,
     save,
 )
-from amex.schema import CATEGORICAL, GROUPS, group_of, sql_list
+from amex.schema import CATEGORICAL, group_of, sql_list
 
 FEATURE_COLS = r"COLUMNS(lambda c: regexp_matches(c, '^[DSPBR]_\d+$') AND c <> 'S_2')"
 KEY_GROUPS = ["D", "P", "B"]  # the brief asks for delinquency, payment and balance
@@ -224,7 +224,7 @@ class EDA:
         auc_of = auc.set_index("feature").auc
 
         fig, axes = plt.subplots(2, 3, figsize=(10, 5.6))
-        for ax, f in zip(axes.flat, features):
+        for ax, f in zip(axes.flat, features, strict=False):  # grid may have spare axes
             d = hists[hists.feature == f]
             lo, hi = d.lo.iloc[0], d.hi.iloc[0]
             width = (hi - lo) / bins
@@ -248,7 +248,7 @@ class EDA:
         self.to_csv(deciles, "key_feature_default_rate_by_decile")
         overall = float(self.con.execute("SELECT AVG(target) FROM labels").fetchall()[0][0])
         fig, axes = plt.subplots(2, 3, figsize=(10, 5.6), sharey=True)
-        for ax, f in zip(axes.flat, features):
+        for ax, f in zip(axes.flat, features, strict=False):  # grid may have spare axes
             d = deciles[deciles.feature == f]
             present = d[d.decile.notna()]
             ax.plot(present.decile, present.default_rate, color=SERIES[0], marker="o", markersize=4)
@@ -274,7 +274,7 @@ class EDA:
         traj = self.query("eda_07_feature_trajectory", features=sql_list(features))
         self.to_csv(traj, "key_feature_trajectories")
         fig, axes = plt.subplots(2, 3, figsize=(10, 5.6))
-        for ax, f in zip(axes.flat, features):
+        for ax, f in zip(axes.flat, features, strict=False):  # grid may have spare axes
             for t in (0, 1):
                 d = traj[(traj.feature == f) & (traj.target == t)].sort_values("months_before_last")
                 ax.plot(-d.months_before_last, d.mean_value, color=TARGET_COLOR[t], label=TARGET_LABEL[t])

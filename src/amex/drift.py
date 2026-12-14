@@ -234,7 +234,7 @@ def plot_statement_months(df: pd.DataFrame, key: list[str], flagged: list[str]) 
                        SERIES[len(key):len(key) + len(flagged)]))
     fig, axes = plt.subplots(len(panels), 1, figsize=(10, 3.4 * len(panels)), sharex=True)
     axes = np.atleast_1d(axes)
-    for ax, (feats, title, colors) in zip(axes, panels):
+    for ax, (feats, title, colors) in zip(axes, panels, strict=True):
         d_all = df[df.feature.isin(feats)]
         top = max(d_all.psi.max() * 1.15, 0.3)
         ax.axhspan(STABLE, MODERATE, color="#f2f2f2", zorder=0)
@@ -242,7 +242,7 @@ def plot_statement_months(df: pd.DataFrame, key: list[str], flagged: list[str]) 
             ax.axhline(level, color="#c2c2c2", lw=1, ls="--")
             if top < 1:
                 ax.text(len(months) - 0.6, level + top * 0.01, label, ha="right", va="bottom", fontsize=7.5, color=INK_2)
-        for f, color in zip(feats, colors):
+        for f, color in zip(feats, colors, strict=False):  # colours run out after 8 series
             d = d_all[d_all.feature == f].sort_values("month")
             ax.plot([x[m] for m in d.month], d.psi, color=color, lw=1.8, marker="o", ms=3.5, label=f)
         split_x = x["2018-03"] + 0.5
@@ -283,7 +283,7 @@ def plot_customers(df: pd.DataFrame) -> str:
     ax.set_xticks(range(len(cols)))
     ax.set_xticklabels([c[4:].replace("score", "model score") for c in cols], fontsize=8)
     ax.set_yticks(range(len(d)))
-    ax.set_yticklabels([f"{p}  (n={n:,})" for p, n in zip(d.period, d.customers)], fontsize=8)
+    ax.set_yticklabels([f"{p}  (n={n:,})" for p, n in zip(d.period, d.customers, strict=True)], fontsize=8)
     ax.xaxis.tick_top()
     ax.grid(False)
     for s in ax.spines.values():

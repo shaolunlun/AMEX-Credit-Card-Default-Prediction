@@ -68,5 +68,5 @@ def test_sql_binning_matches_numpy():
     sql = read_sql("drift/02_statement_month_bins.sql", feature="X",
                    edges="[" + ", ".join(repr(float(e)) for e in edges) + "]")
     got = dict(con.execute(f"SELECT bin, n FROM ({sql.rstrip().rstrip(';')})").fetchall())
-    want = dict(zip(*np.unique(bin_index(vals, edges), return_counts=True)))
+    want = dict(zip(*np.unique(bin_index(vals, edges), return_counts=True), strict=True))
     assert got == {int(k): int(v) for k, v in want.items()}

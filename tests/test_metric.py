@@ -56,12 +56,12 @@ def test_reversed_ranking_has_negative_gini_and_no_capture():
 
 def _naive_metric(y, s):
     """Row-by-row loop written straight from the definition, as an independent check."""
-    rows = sorted(zip(s, y), key=lambda r: -r[0])
+    rows = sorted(zip(s, y, strict=True), key=lambda r: -r[0])
     weight = [20 if t == 0 else 1 for _, t in rows]
     total_w, total_pos = sum(weight), sum(t for _, t in rows)
 
     cutoff, seen, captured = int(0.04 * total_w), 0, 0
-    for (_, t), w in zip(rows, weight):
+    for (_, t), w in zip(rows, weight, strict=True):
         seen += w
         if seen > cutoff:
             break
@@ -71,7 +71,7 @@ def _naive_metric(y, s):
         w_all = [20 if t == 0 else 1 for t in labels]
         cum_w = cum_pos = 0.0
         out = 0.0
-        for t, w in zip(labels, w_all):
+        for t, w in zip(labels, w_all, strict=True):
             cum_w += w
             cum_pos += t * w
             out += w * (cum_pos / total_pos - cum_w / total_w)
