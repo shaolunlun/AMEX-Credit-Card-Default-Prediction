@@ -17,7 +17,8 @@ Outputs:
   reports/shap_global.csv                       mean |SHAP| per feature (5,000 test customers)
   reports/figures/model_05_shap_global.png      top features + how P_2_last drives risk
   reports/figures/model_06_shap_top_customers.png   drivers for the 3 highest-risk customers
-  data/explain/top_customers_shap.parquet       top drivers of the highest-risk test customers
+  data/explain/top_customers_shap.parquet       top drivers of the 1,000 highest-risk test customers
+                                                and the 500 closest to the decision threshold
                                                 (used by the dashboard; gitignored)
 """
 
@@ -35,6 +36,7 @@ from amex.threshold import to_population_prob
 
 GLOBAL_SAMPLE = 5_000    # customers for global importance (std error of a mean |SHAP| is small by then)
 TOP_CUSTOMERS = 1_000    # highest-risk test customers explained one by one
+NEAR_THRESHOLD = 500     # plus the customers whose real-world probability is closest to the threshold
 DRIVERS_PER_CUSTOMER = 10
 
 
@@ -88,28 +90,41 @@ def main() -> None:
     print("by source feature (top 8):", by_source.head(8).round(3).to_dict())
     print("by aggregate:", by_agg.round(3).to_dict())
 
-    # 3. Per-customer drivers for the highest-risk test customers.
-    top = np.argsort(-score, kind="stable")[:TOP_CUSTOMERS]
-    sv_top, base_top = shap_values(booster, te.X[top])
+    # 3. Per-customer drivers: the highest-risk test customers, plus the customers closest to
+    #    the decision threshold, where drivers pull both ways and the decision is uncertain.
+    import json
+
+    t = json.loads((path("reports_dir") / "threshold.json").read_text())["threshold"]
+    order_all = np.argsort(-score, kind="stable")
+    global_rank = np.empty(len(score), dtype=np.int64)
+    global_rank[order_all] = np.arange(1, len(score) + 1)
+    top = order_all[:TOP_CUSTOMERS]
+    rest = order_all[TOP_CUSTOMERS:]
+    near = rest[np.argsort(np.abs(to_population_prob(score[rest]) - t), kind="stable")[:NEAR_THRESHOLD]]
+    chosen = np.r_[top, near]
+    groups = ["highest risk"] * len(top) + ["near threshold"] * len(near)
+    sv_c, base_c = shap_values(booster, te.X[chosen])
     rows = []
-    for r, i in enumerate(top):
-        order = np.argsort(-np.abs(sv_top[r]))[:DRIVERS_PER_CUSTOMER]
+    for r, (i, grp) in enumerate(zip(chosen, groups)):
+        order = np.argsort(-np.abs(sv_c[r]))[:DRIVERS_PER_CUSTOMER]
         for k, j in enumerate(order):
-            rows.append({"customer_ID": te.customer_ID[i], "risk_rank": r + 1, "score": score[i],
-                         "p_default_real": float(to_population_prob(score[i])), "target": int(te.y[i]),
-                         "base_value": base_top[r], "driver_rank": k + 1, "feature": cols[j],
-                         "value": float(te.X[i, j]), "shap": float(sv_top[r, j]),
-                         "other_features_shap": float(sv_top[r].sum() - sv_top[r, order].sum())})
+            rows.append({"customer_ID": te.customer_ID[i], "group": grp, "risk_rank": int(global_rank[i]),
+                         "score": score[i], "p_default_real": float(to_population_prob(score[i])),
+                         "target": int(te.y[i]), "base_value": base_c[r], "driver_rank": k + 1, "feature": cols[j],
+                         "value": float(te.X[i, j]), "shap": float(sv_c[r, j]),
+                         "other_features_shap": float(sv_c[r].sum() - sv_c[r, order].sum())})
     drivers = pd.DataFrame(rows)
     out = ROOT / "data" / "explain"
     out.mkdir(parents=True, exist_ok=True)
     drivers.to_parquet(out / "top_customers_shap.parquet", index=False)
-    print(f"top {TOP_CUSTOMERS} customers: {drivers.groupby('customer_ID').target.first().mean():.1%} actually defaulted")
+    by_group = drivers.drop_duplicates("customer_ID").groupby("group").target.agg(["size", "mean"])
+    print("explained customers (count, share that defaulted):", by_group.round(3).to_dict("index"))
 
     # Dependence data for the top feature (value vs SHAP), for the figure.
     j = cols.index(g.feature.iloc[0])
     dep = pd.DataFrame({"value": te.X[idx, j], "shap": sv[:, j]})
-    print("figures:", plot_global(g, dep, g.feature.iloc[0]), plot_customers(drivers, n=3))
+    print("figures:", plot_global(g, dep, g.feature.iloc[0]),
+          plot_customers(drivers[drivers.group == "highest risk"], n=3))
 
 
 # --------------------------------------------------------------------------- figures

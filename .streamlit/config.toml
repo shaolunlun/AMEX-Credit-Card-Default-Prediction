@@ -1,0 +1,7 @@
+# Dashboard settings (read by `streamlit run` from the project root).
+[theme]
+base = "light"          # chart text and palette are designed for a light background
+primaryColor = "#257de0"
+
+[browser]
+gatherUsageStats = false

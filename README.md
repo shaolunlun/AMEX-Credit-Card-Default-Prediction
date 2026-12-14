@@ -31,12 +31,13 @@ uv run python -m amex.explain            # SHAP: global importance + highest-ris
 uv run python -m amex.download --with-test   # Kaggle's unlabelled later months (3.3 GB), for drift
 uv run python -m amex.features --source kaggle_test --as-of 2019-10-31 --sample-pct 10   # ~4 min
 uv run python -m amex.drift              # PSI by statement month, by customer group, all inputs
+uv run streamlit run app/streamlit_app.py   # dashboard at http://localhost:8501
 uv run pytest                            # SQL logic, Amex metric, threshold and model helpers
 ```
 
 Findings so far: [data dictionary](reports/data_dictionary.md), [EDA](reports/eda.md),
 [model comparison](reports/models.md), [threshold, test results, stability and SHAP](reports/final_evaluation.md),
-[drift monitoring](reports/drift.md),
+[drift monitoring](reports/drift.md), the dashboard (`app/streamlit_app.py`),
 [decision log](docs/decisions.md).
 
 The raw data is never committed (Kaggle's rules forbid redistribution); `data/` is gitignored.
