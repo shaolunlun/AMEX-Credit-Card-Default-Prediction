@@ -19,10 +19,14 @@ uv run python -m amex.data_dictionary    # reports/data_dictionary.md
 uv run python -m amex.eda                # reports/eda.md tables + reports/figures/eda_*.png
 uv run python -m amex.features --sample-pct 10   # dev run: features for 10% of customers
 uv run python -m amex.features           # all customers: 458,913 x 1,047 columns (~8 min)
-uv run pytest                            # SQL logic tested on a hand-checked toy table
+uv run python -m amex.train --model all --sample-pct 10   # dev run of both models
+uv run python -m amex.train --model logreg                # baseline (~1 min)
+uv run python -m amex.train --model lgbm                  # 3 imbalance variants
+uv run python -m amex.evaluate           # validation comparison, bootstrap CIs, chosen model
+uv run pytest                            # SQL logic, Amex metric and model helpers
 ```
 
 Findings so far: [data dictionary](reports/data_dictionary.md), [EDA](reports/eda.md),
-[decision log](docs/decisions.md).
+[model comparison](reports/models.md), [decision log](docs/decisions.md).
 
 The raw data is never committed (Kaggle's rules forbid redistribution); `data/` is gitignored.

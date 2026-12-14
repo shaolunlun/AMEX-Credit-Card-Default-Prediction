@@ -1,0 +1,5 @@
+model,label,amex,gini,top4,roc_auc,pr_auc,pr_auc_pop,amex_ci_low,amex_ci_high,amex_vs_logreg,vs_logreg_ci_low,vs_logreg_ci_high
+logreg,Logistic regression,0.71765,0.88620,0.54909,0.94310,0.84749,0.33186,0.70988,0.72450,0.00000,0.00000,0.00000
+lgbm_none,"LightGBM, no reweighting",0.79288,0.92474,0.66102,0.96237,0.89970,0.48173,0.78523,0.79876,0.07523,0.06962,0.08072
+lgbm_balanced,"LightGBM, balanced classes",0.79236,0.92454,0.66018,0.96227,0.89954,0.48196,0.78585,0.79917,0.07471,0.06994,0.08026
+lgbm_population,"LightGBM, population weights",0.79470,0.92512,0.66427,0.96256,0.90045,0.48777,0.78745,0.80047,0.07705,0.07208,0.08192

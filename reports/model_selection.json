@@ -1,0 +1,16 @@
+{
+  "chosen_lgbm": "lgbm_none",
+  "reason": "no reweighting is simplest and no variant beat it with a 95% CI excluding zero",
+  "bootstrap_resamples": 200,
+  "valid_customers": 68836,
+  "diff_vs_none_ci95": {
+    "lgbm_balanced": [
+      -0.00408,
+      0.00257
+    ],
+    "lgbm_population": [
+      -0.00139,
+      0.0052
+    ]
+  }
+}

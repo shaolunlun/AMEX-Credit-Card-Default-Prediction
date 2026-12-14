@@ -1,0 +1,5 @@
+model,valid_amex,valid_auc,n_features,params,best_iteration,train_customers,seconds
+logreg,0.71765,0.9431,25,"{""alpha"": 1, ""alpha_grid"": [1, 10, 100]}",,321240,20.8
+lgbm_none,0.79288,0.96237,1044,"{""learning_rate"": 0.05, ""num_leaves"": 63, ""feature_fraction"": 0.3, ""scale_pos_weight"": 1.0}",691.0,321240,155.1
+lgbm_balanced,0.79236,0.96227,1044,"{""learning_rate"": 0.05, ""num_leaves"": 63, ""feature_fraction"": 0.3, ""scale_pos_weight"": 2.8619860543399858}",475.0,321240,121.4
+lgbm_population,0.7947,0.96256,1044,"{""learning_rate"": 0.05, ""num_leaves"": 63, ""feature_fraction"": 0.3, ""scale_pos_weight"": 0.05}",1383.0,321240,279.4
