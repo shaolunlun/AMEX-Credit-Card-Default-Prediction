@@ -121,6 +121,8 @@ Full write-ups:
   model's inputs and score.
 - **About the data.**
 
+![Dashboard: headline metrics, the highest-risk test customers, and the SHAP drivers behind one customer's score](reports/figures/dashboard.png)
+
 ## Limitations
 
 - **The costs are assumptions.** The 10:1 ratio is illustrative. The sensitivity table and
