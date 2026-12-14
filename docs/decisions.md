@@ -10,7 +10,8 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 **Contents:** [Phase 0: setup and data](#phase-0-setup-and-data) ·
 [Phase 1: EDA in SQL](#phase-1-eda-in-sql) ·
 [Phase 2: feature engineering and split](#phase-2-feature-engineering-and-split) ·
-[Open decisions](#open-decisions-for-phase-3)
+[Phase 3: metric, baseline and LightGBM](#phase-3-metric-baseline-and-lightgbm) ·
+[Open decisions](#open-decisions-for-phase-4)
 
 ---
 
@@ -690,10 +691,369 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 
 ---
 
-## Open decisions for Phase 3
+## Phase 3: metric, baseline and LightGBM
+
+Headline (validation split, 68,836 customers): logistic regression **0.7176**, LightGBM
+**0.7929** on the Amex metric. Full write-up in `reports/models.md`.
+
+### 3.1 The competition metric, written ourselves and tested by hand
+
+- **Decision:** `src/amex/metric.py` implements M = 0.5 x (G + D):
+  - **G**, the normalised Gini: sort customers by score, highest first; sum, weighted, the gap
+    between the share of defaulters found so far (the Lorentz curve) and the share of all
+    customers seen so far (the random line); divide by the same sum for a perfect ranking.
+  - **D**, the top-4% capture: take the highest-scoring customers until they make up 4% of
+    the total weight; D is the share of all defaulters in that group.
+  - **Every non-defaulter has weight 20**, which undoes Amex's 5% subsample (0.4 below
+    shows why).
+  - The **4% cut-off is truncated with `int()`**, as in the competition's reference code.
+  - **Ties are broken by a stable sort** (`np.argsort(-score, kind="stable")`), so equal
+    scores keep their input order and the result does not depend on numpy's choice of sort
+    algorithm. This is the one deliberate change from the reference code.
+- **Why write it:** it is the number every model choice is judged on, so it has to be right.
+  scikit-learn has no such metric. Writing it also forces you to understand it, which an
+  interviewer will test.
+- **Verification:** 13 tests in `tests/test_metric.py`:
+  1. a **hand-checked example** (below);
+  2. a **naive row-by-row loop** written straight from the definition, a completely different
+     code path, agrees to a relative 1e-9 on three random datasets of 3,000 customers;
+  3. properties: a perfect ranking scores 1; shuffling the input changes nothing; any
+     order-preserving transform of the scores (e.g. `log(s + 1) * 5`) changes nothing; G is
+     within 0.005 of 2 x AUC − 1 on 200,000 customers; bad input (labels other than 0/1, one
+     class only, NaN scores, mismatched lengths) raises an error.
+- **Example (hand-checked, 5 customers already in score order):**
+
+  | score | 0.9 | 0.8 | 0.7 | 0.2 | 0.1 |
+  |---|---|---|---|---|---|
+  | y | 1 | 0 | 1 | 0 | 0 |
+  | weight | 1 | 20 | 1 | 20 | 20 |
+  | cumulative weight (random line, in 62nds) | 1 | 21 | 22 | 42 | 62 |
+  | Lorentz (share of the 2 defaulters, in 62nds) | 31 | 31 | 62 | 62 | 62 |
+
+  - **D:** total weight 62, cut-off int(0.04 x 62) = int(2.48) = 2. Only the first customer
+    (cumulative weight 1) fits. It is one of the 2 defaulters, so D = 1/2.
+  - **G:** model sum of weight x (Lorentz − random) = 1(31−1) + 20(31−21) + 1(62−22) +
+    20(62−42) + 20(0) = 30 + 200 + 40 + 400 = **670**. A perfect ranking puts both defaulters
+    first: 30 + 60 + 800 + 400 = **1290**. G = 670/1290 = **67/129**.
+  - **M** = 0.5 x (67/129 + 0.5).
+- **A test assumption that was wrong:** a reversed ranking (all defaulters last) does **not**
+  give G = −1 exactly; the test case (70 non-defaulters, 30 defaulters) gives **−1.027**.
+  The sum is taken at the *end* of each step, not over a smooth curve. That adds a term
+  (here −9.3) that depends only on the weights, not on the order, so it is the same for
+  every ranking. The perfect ranking's sum is 700 − 9.3 = 690.7 and the reversed one's is
+  −700 − 9.3 = −709.3, so G = −709.3 / 690.7 = −1.027. With large samples the term is
+  negligible, which is why G ≈ 2 x AUC − 1 holds closely on real data.
+
+### 3.2 Memory: stream each split into one preallocated float32 matrix
+
+- **Decision:** `load_split()` in `src/amex/dataset.py` counts the split's rows, allocates
+  one float32 numpy array of the final size, then has DuckDB stream the rows in batches of
+  20,000 and copies each batch into place. Only the split being used is read; the test split
+  is never loaded in Phase 3. This settles the first Phase 3 open question.
+- **Why:** the train split is 321,240 customers x 1,044 features = 1.34 GB as float32, and
+  free RAM during Phase 2 was 3.4–4.6 GB. `pd.read_parquet` would turn the integer columns
+  into float64 and briefly hold both an Arrow copy and a pandas copy. Here peak memory is
+  about the size of the final array.
+- **Check:** rows come back in `customer_ID` order (the file is written that way); the loader
+  checks this and the row count, and a test checks that each split returns exactly its own
+  customers.
+- **Example:**
+  ```python
+  X = np.empty((n, len(columns)), dtype=np.float32)        # allocated once
+  reader = con.sql(f"SELECT customer_ID, target, {select} {where}").to_arrow_reader(20_000)
+  for batch in reader:
+      for j in range(len(columns)):
+          X[i:i + k, j] = batch.column(j + 2).to_numpy(zero_copy_only=False)
+  ```
+  Measured process memory (RSS): **1.59 GB** peak while loading train, then **1.0 GB** once
+  LightGBM had binned it and the float copy was freed (3.5). The baseline loads only the
+  `_last` columns to choose features, then just its 25 columns.
+
+### 3.3 Baseline features: 12 chosen on the training split only
+
+- **Decision:** a deliberately small baseline. Rank every numeric feature by the univariate
+  ROC-AUC of its **last** value on **train only**, using strength = |AUC − 0.5| (a linear
+  model can use either direction). Walk down the ranking and keep a feature unless:
+  - its coverage (share of customers with a value) is below **0.5**, or
+  - its **Spearman** correlation with an already-chosen feature is above **0.8** in absolute
+    value (computed as Pearson correlation on ranks).
+
+  Stop at **12** features. The model gets `n_statements` plus the **last** and **mean** of
+  each: 1 + 12 x 2 = **25 columns**. All four settings are in `config.yaml` (`model.logreg`).
+  This settles the second Phase 3 open question.
+- **Why:**
+  - **Train only:** feature selection is fitting. Choosing features by how well they separate
+    the classes in validation or test would leak those customers' labels into the model (1.2).
+  - **Spearman, not Pearson:** like AUC it only uses the order of values, so skewed features
+    and curved relationships do not distort it.
+  - **Correlation cut-off:** many features are near-duplicates. Two copies of one signal add
+    little and make logistic regression coefficients unstable.
+  - **Coverage:** a feature that is mostly missing would be mostly imputed values.
+- **Chosen:** P_2, D_48, D_77, B_18, B_2, B_3, B_1, B_9, B_40, B_19, S_3, B_28.
+- **Example** (top of `reports/logreg_features.csv`):
+
+  | Rank | Feature | Coverage | AUC of last value | Result |
+  |---|---|---|---|---|
+  | 1 | P_2 | 99.3% | 0.083 (lower = riskier; 1 − 0.083 = 0.917, as in Phase 1) | chosen |
+  | 2 | D_48 | 87.4% | 0.878 | chosen |
+  | 3 | D_61 | 89.5% | 0.850 | skipped: Spearman 0.878 with the chosen set |
+  | 4 | D_77 | 53.4% | 0.151 | chosen (just above 50% coverage) |
+  | 5 | B_18 | 100% | 0.151 | chosen |
+  | 6 | B_42 | 1.4% | 0.153 | skipped: missing for almost everyone |
+  | 7 | B_7 | 100% | 0.847 | skipped: Spearman 0.832 |
+
+  D_44 and D_75 were also strong but skipped as near-duplicates. A test on toy data checks the
+  rule: of a feature and its near-copy only one is kept, and a perfect but 90%-missing
+  feature is skipped.
+
+### 3.4 Baseline pipeline: impute, flag, scale, L2 logistic regression
+
+- **Decision:** a scikit-learn `Pipeline`, so every step is fitted on train and only applied
+  to validation:
+  1. `SimpleImputer(strategy="median", add_indicator=True)`: fill missing values with the
+     training median **and** add a 0/1 "was missing" column per feature that had gaps;
+  2. `StandardScaler()`: each column to mean 0, standard deviation 1 (train statistics);
+  3. `LogisticRegression(alpha=...)` with an L2 penalty, `max_iter=2000`.
+
+  The penalty strength is picked from **alpha in {1, 10, 100}** on the validation Amex metric.
+- **Why:**
+  - **Median, not mean:** many features are skewed; the median is not pulled by outliers.
+  - **Missing flags:** Phase 1 (1.7) showed missingness predicts default (R_9, B_17). The
+    imputed value alone would hide that; the flag gives the model its own coefficient for it.
+  - **Scaling:** the L2 penalty shrinks every coefficient by the same rule, which is only fair
+    when the columns are on the same scale. It also helps the solver converge.
+  - **Pipeline:** fitting the imputer and scaler on all data would leak validation statistics
+    into training. The pipeline makes that mistake impossible.
+- **About alpha:** scikit-learn 1.10 deprecated `C` in favour of `alpha` = 1/C, so a larger
+  alpha means *more* regularisation (alpha = 1 is the old default C = 1).
+- **Result: it barely mattered.**
+
+  | alpha | 1 | 10 | 100 |
+  |---|---|---|---|
+  | Validation Amex | 0.7176 | 0.7175 | 0.7175 |
+
+  With 321,240 customers and 25 columns there is very little overfitting to regularise away.
+  alpha = 1 was kept. The whole baseline run (feature selection, loading, three fits) took
+  20.8 s.
+
+### 3.5 LightGBM: settings, and binning once for all variants
+
+- **Decision:** all 1,044 features, with these settings (`config.yaml`, `model.lgbm`):
+
+  | Setting | Value | Why |
+  |---|---|---|
+  | `learning_rate` | 0.05 | small steps; early stopping (3.6) picks the number of rounds |
+  | `num_leaves` | 63 | trees deep enough to capture interactions |
+  | `min_child_samples` | 100 | no leaf built on a handful of customers |
+  | `feature_fraction` | 0.3 | each tree sees 30% of features: many are near-duplicates (mean/last/min of the same source), so this stops a few from dominating every tree, and it is faster |
+  | `bagging_fraction`, `bagging_freq` | 0.8, 1 | each tree sees 80% of customers: less overfitting |
+  | `lambda_l2` | 2.0 | mild shrinkage of leaf values |
+  | `max_bin` | 255 | default histogram resolution |
+  | `num_threads`, `deterministic`, `force_col_wise` | 8, true, true | the same model on every rerun |
+  | `num_boost_round`, `early_stopping_rounds` | 5000, 200 | an upper limit; stopping decides |
+
+  The 11 categorical features' `_last` columns are declared categorical, so LightGBM splits
+  them into groups of codes instead of treating the codes as numbers (2.6). Missing values
+  are passed as NaN; LightGBM learns which side of each split they go to.
+- **Binning once:** LightGBM first turns every feature into at most 255 bins (the
+  `Dataset`). That is done **once**, and the three imbalance variants (3.7) reuse it, since
+  only `scale_pos_weight` changes between them. The float32 matrix is then freed
+  (`free_raw_data=True`), which is why memory fell from 1.59 to 1.0 GB.
+- **Why these values and not tuned ones:** they are common, sensible starting values for a
+  dataset of this size. A large search on validation would make the validation numbers more
+  optimistic (3.10) for a gain the bootstrap CIs (3.8) probably could not distinguish.
+- **Example (per variant):**
+
+  | Variant | Best round | Training time |
+  |---|---|---|
+  | No reweighting | 691 | 155 s |
+  | Balanced classes | 475 | 121 s |
+  | Population weights | 1,383 | 279 s |
+
+### 3.6 Early stopping on validation ROC-AUC
+
+- **Decision:** after each round LightGBM scores validation; training stops when validation
+  **ROC-AUC** has not improved for **200 rounds**, and the model from the best round is kept.
+- **Why AUC, not the alternatives:**
+  - **Not log-loss** (LightGBM's default for binary): log-loss judges the probabilities
+    themselves. The reweighted variants (3.7) shift every probability on purpose, so
+    log-loss would penalise them for a calibration shift that has nothing to do with how
+    well they rank, and would stop them at a different point for that reason.
+  - **Not the Amex metric itself:** its top-4% half depends on a few thousand customers at
+    the very top, so it jumps around from round to round; stopping on it would react to noise.
+    AUC is smooth and closely tracks the Gini half (G ≈ 2 x AUC − 1, 3.1).
+- **Cost:** the number of rounds is chosen on validation, so validation scores are slightly
+  optimistic (3.10).
+
+### 3.7 Class imbalance: three variants, and a rule fixed before looking
+
+- **Decision:** train three LightGBM variants that differ only in `scale_pos_weight` (the
+  weight on each defaulter), compare them on validation, and choose with a rule written
+  **before** the results were seen: keep **`none`** (the simplest) unless another variant
+  beats it with a paired bootstrap 95% CI for the difference that **excludes zero**
+  (`choose_variant()` in `evaluate.py`). This settles the third Phase 3 open question.
+
+  | Variant | `scale_pos_weight` | Idea |
+  |---|---|---|
+  | `none` | 1 | train on the sample as it is (25.9% defaulters) |
+  | `balanced` | 2.86 (= non-defaulters / defaulters in train) | upweight defaulters to a 50/50 mix |
+  | `population` | 0.05 (= 1/20) | undo Amex's 5% subsample: each non-defaulter counts 20 |
+- **Why a pre-set rule:** with three variants and a noisy metric, the highest point estimate
+  will often win by luck. Fixing the rule in advance stops "pick whichever looks best", and
+  defaulting to the simplest model means a more complex choice has to earn its place.
+- **No resampling** (over- or under-sampling): reweighting does the same job without
+  duplicating or throwing away customers.
+- **Outcome: tied.**
+
+  | Variant | Validation Amex (95% CI) | Difference vs `none` (95% CI) |
+  |---|---|---|
+  | `none` | 0.7929 (0.7852–0.7988) | |
+  | `balanced` | 0.7924 (0.7858–0.7992) | −0.0041 to +0.0026 |
+  | `population` | 0.7947 (0.7874–0.8005) | −0.0014 to +0.0052 |
+
+  `population` has the highest point estimate, but its CI includes zero, so the rule keeps
+  **`none`**, saved as `models/lgbm.txt`.
+- **Why they tie:** reweighting mainly moves all predicted probabilities up (`balanced`) or
+  down (`population`); the order of customers, which is all the Amex metric looks at, barely
+  changes. The probabilities do differ, which matters for the Phase 4 threshold: there the
+  `none` model's scores are converted to real-world probabilities (Open decisions).
+
+### 3.8 Uncertainty: paired bootstrap, 200 resamples
+
+- **Decision:** draw 200 resamples of validation customers (with replacement, seed 42) and
+  compute every model's Amex metric on the **same** resample. 95% CIs are the 2.5th and
+  97.5th percentiles, both for each model and for each difference between two models.
+- **Why paired:** some resamples happen to contain easier customers and every model scores
+  higher on them. Taking the difference on the same customers cancels that shared noise, so
+  the CI of a difference is much narrower than the two separate CIs suggest. For example
+  `population`'s own CI is 0.013 wide, but its difference from `none` is only 0.0066 wide.
+  Comparing two separate CIs for overlap would be far too conservative.
+- **Why 200:** enough for stable 2.5%/97.5% percentiles, and the Amex metric needs a sort of
+  68,836 customers per model per resample.
+- **Example:** LightGBM vs the baseline: **+0.075** (95% CI 0.070 to 0.081). Clearly real.
+
+### 3.9 What is reported, and what is not
+
+- **Decision:** per model, on validation: the Amex metric and its two halves (Gini, top-4%
+  capture), ROC-AUC, and PR-AUC (average precision) **twice**: on the sample as it is, and at
+  the real-world mix (each non-defaulter weighted 20). **Accuracy is never reported.**
+- **Results** (`reports/model_comparison.csv`):
+
+  | Model | Features | Amex (95% CI) | Gini | Top-4% | ROC-AUC | PR-AUC sample | PR-AUC real mix |
+  |---|---:|---|---:|---:|---:|---:|---:|
+  | Logistic regression | 25 | 0.7176 (0.7099–0.7245) | 0.8862 | 0.5491 | 0.9431 | 0.8475 | 0.3319 |
+  | **LightGBM, `none`** | 1,044 | **0.7929** (0.7852–0.7988) | 0.9247 | 0.6610 | 0.9624 | 0.8997 | 0.4817 |
+
+  The biggest gain is in the top 4%: LightGBM catches 66.1% of all defaulters there, the
+  baseline 54.9%.
+- **Why PR-AUC twice:** precision depends on how common defaulters are; ROC-AUC does not.
+  On the sample (25.9% defaulters) LightGBM's PR-AUC is **0.900**. Weighting each
+  non-defaulter 20 (about 1.7% defaulters, close to a real card portfolio) gives **0.482**.
+  Same model, same ranking: there are just 20 times as many good customers to mistake for
+  bad ones. The weighted version is the honest one for a lender. A test checks that the
+  weighted PR-AUC equals the PR-AUC with each non-defaulter literally copied 20 times.
+- **Why no accuracy:** predicting "no default" for everyone scores 74% on the sample and
+  about 98% in the real population, while catching no one.
+- **Check:** ROC-AUC 0.9624 gives 2 x 0.9624 − 1 = 0.9248, against Gini 0.9247; for the
+  baseline 0.8862 both. The metric behaves as 3.1 predicts.
+
+### 3.10 Validation for every choice; test untouched
+
+- **Decision:** validation decided alpha, the number of boosting rounds and the imbalance
+  variant. The test split (68,837 customers) is not read by `amex.train` or `amex.evaluate`
+  and will be scored **once**, in Phase 4.
+- **Why:** every choice made on validation fits it a little, so validation numbers are
+  slightly **optimistic**. Only a split that played no part in any choice gives an unbiased
+  estimate. The bias here should be small (few choices, 68,836 customers), and test will
+  show it.
+- **Related caveat:** on the 10% dev sample (about 6,900 validation customers) the baseline
+  scored 0.7297, against 0.7176 on the full validation split. A CI about √10 ≈ 3 times wider
+  covers a gap of that size: small samples move the top-4% half a lot.
+
+### 3.11 What LightGBM uses: gain importance
+
+- **Decision:** save each feature's **gain** (total improvement in the training loss from
+  splits on it) and split count; SHAP follows in Phase 4.
+- **Findings** (`reports/importance_lgbm_none.csv`):
+  - **P_2 dominates:** P_2_last, P_2_min and P_2_mean are the top three. The next two are
+    D_48_last and B_1_last.
+  - **By summary type:** last value 52% of total gain, mean 19%, min 13%, max 8%, std 5%,
+    last-minus-previous 4%. "Where the customer is now" matters most, but the history adds
+    a lot.
+  - **Concentration:** the top 20 features carry 66% of the gain; 136 of the 1,044 are never
+    used in a split.
+- **Caveat:** gain is measured on training data and is spread unpredictably between
+  near-duplicate features (with `feature_fraction` 0.3, whichever copy a tree sees gets the
+  credit). It says what the model uses, not what causes default.
+
+### Problems hit in Phase 3
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `fetch_record_batch` not found | DuckDB 2.0 has no `fetch_record_batch` on connections; `con.execute(...).to_arrow_reader()` works but warns about an extra copy | `con.sql(query).to_arrow_reader(batch_rows)` |
+| The loader could not find the full feature file | `output_path()` treats `sample_pct >= 100` as "full data" (no suffix); the loader first passed 0 for "no sample", so it looked for a `_sample0` file | Pass `sample_pct or 100` |
+| Deprecation warning from `LogisticRegression(C=...)` | scikit-learn 1.10 deprecated `C` in favour of `alpha` = 1/C | Use `alpha`; the grid is written as alpha in `config.yaml` |
+| LightGBM: "Cannot set categorical feature after freed raw data" | `lgb.train` re-links the validation `Dataset` to the training one before boosting. The validation set had been built without train's `feature_name` and `categorical_feature` list, and had freed its raw data, so the categorical settings could not be applied | Give validation the same names and categorical list, and `free_raw_data=False` for validation only (0.3 GB); train still frees its raw data |
+| The log of a background training run stayed empty | Python block-buffers stdout when it is redirected to a file, so prints sit in a buffer | `sys.stdout.reconfigure(line_buffering=True)` in `main()` |
+| A metric test failed: reversed ranking gave G = −1.027, not −1 | The test assumed the discrete weighted sum is symmetric; it is not on small samples (3.1) | The test now asserts −1.05 < G < −0.95 and explains why. The metric was right; the test was wrong |
+
+### Interview questions: Phase 3
+
+1. **"Why the Amex metric and not accuracy?"**
+   Accuracy rewards doing nothing: predicting "no default" for everyone scores 74% on the
+   sample and about 98% in the real population. The Amex metric matches what a lender does:
+   rank everyone (the Gini half) and act on the riskiest few percent (the top-4% half), with
+   non-defaulters weighted 20 so it reflects the real population.
+
+2. **"Your Gini is almost exactly 2 x AUC − 1. Why?"**
+   Gini and AUC both measure how well the scores rank defaulters above non-defaulters. The
+   weights are the same for everyone in a class, so the weighted AUC equals the ordinary AUC.
+   The metric's discrete sum adds a small error on tiny samples (−1.027 instead of −1 in a
+   100-customer test), but with 68,836 customers it vanishes: 0.9247 against 0.9248.
+
+3. **"Your three class-imbalance variants scored the same. Does reweighting do nothing?"**
+   It changes the probabilities, not the order. Upweighting defaulters pushes every predicted
+   probability up; downweighting pushes them down. Ranking metrics only see the order, so
+   they tie: the CIs for the differences include zero. The probabilities matter later, for a
+   cost-based threshold, and there I correct them to the real-world default rate instead.
+
+4. **"`population` had the highest score. Why didn't you pick it?"**
+   The rule was fixed before seeing results: keep the simplest variant unless another beats
+   it with a paired bootstrap 95% CI excluding zero. Its difference was −0.0014 to +0.0052,
+   so it could easily be luck. Picking the best point estimate out of three noisy ones is a
+   small form of overfitting to validation.
+
+5. **"PR-AUC dropped from 0.900 to 0.482. Is the model worse than you said?"**
+   No, same model and same ranking. Precision depends on the base rate. The sample has 25.9%
+   defaulters because Amex kept only 5% of non-defaulters; weighting them back by 20 gives
+   about 1.7%, so each flagged group contains far more good customers. 0.482 is the number a
+   lender would see; ROC-AUC and the Amex metric are unaffected by this.
+
+6. **"Why choose the baseline's features on the training split only?"**
+   Choosing features by how well they separate the classes is fitting a model. Doing it on
+   validation or test would use those customers' labels, and the scores there would be
+   optimistic. Same reason the imputer and scaler are inside a pipeline fitted on train.
+
+7. **"Why does LightGBM beat logistic regression by 0.075?"**
+   Four reasons. It uses all 1,044 features, not 25. Trees capture non-linear shapes such as
+   P_3's U-shape without manual binning. They capture interactions between features, which a
+   linear model only gets if you build them by hand. And they handle missing values
+   natively, learning a direction at each split, instead of a median plus a flag. The paired
+   bootstrap CI for the gain is 0.070 to 0.081, so it is not noise.
+
+8. **"You used validation for early stopping. What does that do to your validation numbers?"**
+   It makes them slightly optimistic: the number of rounds was chosen because it scored best
+   on validation. The same goes for alpha and the imbalance variant. The effect should be
+   small, with a few choices on 68,836 customers, but that's why test is untouched and will be
+   scored once in Phase 4 for the unbiased number.
+
+---
+
+## Open decisions for Phase 4
 
 | Question | Proposal | Status |
 |---|---|---|
-| Memory for training: the train split is 321,240 customers x ~1,044 features ≈ 1.34 GB as float32, plus LightGBM's own binned copy; free RAM during Phase 2 was 3.4–4.6 GB | Load train and validation only, as float32, and close other apps before training | Proposed |
-| Logistic regression baseline | A small set of aggregated features, with missing-value indicator columns and standardisation fitted on train only | Proposed |
-| Class imbalance: 25.9% defaulters, because Amex kept only 5% of non-defaulters | Handle it through the metric's weights and the choice of threshold rather than resampling; compare with LightGBM's `scale_pos_weight` | To decide in Phase 3 |
+| Cost assumptions for the decision threshold | Two costs, a missed defaulter and a wrongly declined good customer, stored in `config.yaml`. Costs are applied at the **real-world mix** (non-defaulters weighted 20). The chosen model was trained without reweighting, so its scores are first converted with the prior correction **p_pop = p / (p + 20(1 − p))** (non-defaulters were sampled at 5%, so the real odds are the sample odds / 20). The threshold is chosen on validation | Default set in Phase 4: approving a defaulter costs 10, rejecting a good customer 1 (`config.yaml`), with sensitivity over ratios 1–50 |
+| Final evaluation | Score the test split **once**, with the chosen LightGBM, the baseline and the threshold fixed on validation; report the same metrics as 3.9 with bootstrap CIs | Proposed |
+| Stability across statement months | As-of-month rescoring (0.8): rebuild features with `uv run python -m amex.features --as-of <date>` for each month; customers keep their split (2.11), so only test customers are rescored, against the same labels | Proposed |
+| Explanations | SHAP: global (which features matter, and in which direction) and per customer for the highest-risk customers. Computed on a sample of customers to keep memory within limits | Proposed |
