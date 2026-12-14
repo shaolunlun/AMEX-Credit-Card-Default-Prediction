@@ -12,7 +12,8 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 [Phase 2: feature engineering and split](#phase-2-feature-engineering-and-split) ·
 [Phase 3: metric, baseline and LightGBM](#phase-3-metric-baseline-and-lightgbm) ·
 [Phase 4: threshold, test results, stability and SHAP](#phase-4-threshold-test-results-stability-and-shap) ·
-[Open decisions](#open-decisions-for-phase-5)
+[Phase 5: drift monitoring with PSI](#phase-5-drift-monitoring-with-psi) ·
+[Open decisions](#open-decisions-for-phase-6)
 
 ---
 
@@ -1420,12 +1421,402 @@ per 1,000 customers. Full write-up in `reports/final_evaluation.md`.
 
 ---
 
-## Open decisions for Phase 5
+## Phase 5: drift monitoring with PSI
+
+Headline: against the training customers, the model's score has PSI **0.003** for Kaggle's
+customers whose last statement is in April 2019 and **0.066** for those whose last statement
+is in October 2019, both under the 0.1 alert level. The five most important source features
+stay below 0.1 in every month up to October 2019. A scan of all 1,044 inputs found three
+changes in how the data was produced; one of them (B_29 filled in from June 2019) explains the
+October 2019 shift. Full write-up in `reports/drift.md`.
+
+### 5.1 PSI: decile bins of the reference, a missing bin, a floor of 1e-4
+
+- **Decision:** PSI = Σ (a_i − e_i) x ln(a_i / e_i) over bins (`src/amex/drift.py`), where e_i is
+  the reference's share of bin i and a_i the comparison's share.
+  - **Bins:** the **deciles of the reference**, computed once and reused for every comparison,
+    so the reference has about 10% in each bin.
+  - **One extra bin for missing values.**
+  - **Floor:** a share of 0 is replaced by **1e-4** (`EPS`), so the log stays finite.
+  - **Bands** (`band()`): below **0.1** stable, **0.1–0.25** moderate shift, above **0.25**
+    significant shift.
+
+  This settles the first and fifth Phase 5 open questions (PSI definition, alert thresholds).
+- **Why:**
+  - **The formula:** in every bin, a − e and ln(a/e) have the same sign, so every term is
+    positive or zero. PSI is 0 only when the two distributions are identical, and it is
+    symmetric: swapping reference and comparison gives the same value. (It is the
+    Kullback–Leibler divergence taken in both directions and added.)
+  - **Deciles of the reference:** every bin then holds enough reference customers for a stable
+    share, and no bin has a tiny e that blows up ln(a/e). **Fixed once:** if each period got
+    its own bins, the PSI values of different months would not be measured on the same scale.
+  - **Missing bin:** missingness predicts default (1.7), and a feature that goes from mostly
+    missing to always present is a real change. If missing values were dropped, the
+    comparison would only see the shape of the present values and miss it (B_29 in 5.9 is
+    exactly this case).
+  - **Floor:** a bin that is empty in one period would give ln(a/0) = infinity. 1e-4 is a
+    thousandth of a 10% bin, so it only matters when a bin is (nearly) empty.
+  - **Bands:** a rule of thumb from credit scoring, not a statistical test. How much PSI moves
+    by chance depends on sample size, so it was measured here (5.5).
+- **Example:** the hand-checked case in `tests/test_drift.py`, two bins:
+  reference (0.5, 0.5), comparison (0.7, 0.3):
+
+  PSI = (0.7 − 0.5) ln(0.7/0.5) + (0.3 − 0.5) ln(0.3/0.5) = 0.2 x 0.336472 + 0.2 x 0.510826
+  = **0.169460**, a moderate shift.
+
+  Other tests: identical distributions give exactly 0; swapping the two gives the same value;
+  an empty bin gives a finite PSI; on normal data a shift of 0.2 standard deviations lands
+  between 0.01 and 0.1 and a shift of 0.8 above 0.25; the same values with 20% newly missing
+  give more than 0.25.
+
+### 5.2 Bin edges are values that occur; repeated edges are dropped
+
+- **Decision:** the edges are the reference's deciles from **`quantile_disc`** in SQL and
+  `np.quantile(..., method="inverted_cdf")` in Python. Both return the smallest value whose
+  cumulative share reaches the decile, so every edge is a value that actually occurs. Repeated
+  edges are dropped (`list_distinct` in SQL, `np.unique` in Python). A value goes in bin
+  "number of edges ≤ value"; missing goes in bin −1.
+- **Why:**
+  - **Integer features keep real edges.** Many features are integer codes or pile up on one
+    value such as 0. The usual interpolated quantile could put an edge at 0.5, between two
+    values that can occur, and different tools interpolate differently, so SQL and Python
+    could disagree. The discrete definition gives the same edges in both.
+  - **Repeated edges dropped.** If 60% of values equal 0, six deciles are all 0. Keeping the
+    duplicates would create bins that are empty by construction. Dropping them leaves fewer,
+    unequal bins: P_2 keeps all 9 edges (10 bins), D_39 only 5.
+- **Example (toy):** reference values 0, 0, 0, 0, 0, 0, 1, 1, 2, 5. Deciles 0.1–0.6 are 0,
+  0.7–0.8 are 1, 0.9 is 2, so the edges are [0, 1, 2]:
+
+  | Bin | missing | below 0 | [0, 1) | [1, 2) | 2 and above |
+  |---|---|---|---|---|---|
+  | Reference share | 0% | 0% | 60% | 20% | 20% |
+
+  `test_sql_binning_matches_numpy` runs the real SQL file on 500 random values (every 25th
+  missing) and checks that every bin has the same count as the Python binning.
+
+### 5.3 Statement months: one SQL view over both files, in a throwaway database
+
+- **Decision:** the first view follows the **raw value on every monthly statement**, from
+  2017-03 (the first training month) to 2019-10 (the last month of Kaggle's test file),
+  against the **March 2018** statements. All of it runs in DuckDB (`sql/drift/`):
+  1. `00_all_statements.sql` defines `statements` as one view over `train.parquet` **and**
+     `test.parquet`, with `union_by_name = true`;
+  2. the usual `01_statements_clean.sql` runs on top, so −1 becomes NULL exactly as in training;
+  3. `01_reference_edges.sql` computes the edges on the March 2018 statements (5.2);
+  4. `02_statement_month_bins.sql` counts statements per month and bin in one `GROUP BY`.
+
+  Python only turns the counts into shares and applies the PSI formula. The connection is an
+  **in-memory database** (`connect(in_memory=True)`), so the project database's `statements`
+  view, which points at `train.parquet`, is never replaced.
+- **Why:**
+  - **March 2018 as reference:** every training customer's last statement is in that month
+    (0.8), so it is where the model's `*_last` inputs come from.
+  - **Raw values by calendar month:** this view does not depend on the feature pipeline, and
+    it shows **when** a change starts (R_1 in April 2018, B_29 in June 2019; 5.9).
+  - **SQL:** both files together are far too large for pandas; DuckDB reads only the date and
+    the one feature column a query needs.
+  - **`union_by_name`:** it matches columns by name and widens a column whose type differs
+    between the files (D_59; problems table).
+- **Example:**
+  ```sql
+  CREATE OR REPLACE VIEW statements AS
+  SELECT * FROM read_parquet(['{train_parquet}', '{test_parquet}'], union_by_name = true);
+
+  SELECT strftime(S_2, '%Y-%m') AS month,
+         CASE WHEN {feature} IS NULL THEN -1
+              ELSE len(list_filter({edges}, lambda e: e <= {feature})) END AS bin,
+         COUNT(*) AS n
+  FROM statements_clean
+  GROUP BY ALL;
+  ```
+
+### 5.4 Statement-month result: stable, with a sawtooth that follows the window, not the calendar
+
+- **Result** (`reports/drift_statement_months.csv`, `reports/figures/model_07_psi_statement_months.png`):
+  the five source features with the largest SHAP importance, **P_2, D_48, D_39, B_4 and B_1**,
+  stay **below 0.1 in every month** of both files. The largest value is **0.084** (D_39,
+  March 2017).
+- **The pattern repeats instead of growing.** P_2, as an example:
+
+  | Month | 2017-03 | 2018-03 | 2018-04 | 2018-10 | 2019-04 | 2019-05 | 2019-10 |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | PSI of P_2 | 0.052 | 0 (reference) | 0.039 | 0.027 | 0.004 | 0.017 | 0.005 |
+
+  PSI falls to about 0 in each group's final month (2018-03 for training, 2019-04 and 2019-10
+  for the two test groups) and jumps up when the mix of statements moves away from those final
+  months: in April 2018 (start of the April 2019 group's window), in October 2018 (the October
+  2019 group's statements start; the monthly count roughly doubles, 436,207 → 851,138), and in
+  May 2019 (the April 2019 group has ended, so only the October group's earlier months remain).
+- **Why it follows position in the window, not time:** Amex picked customers by their **last**
+  statement, and the label is measured from it. Defaulters deteriorate towards that statement
+  (Phase 1: their mean P_2 falls from 0.439 to 0.334), so months further from it look
+  healthier, whatever the calendar date. The training months show the same decline towards 0,
+  and the model was trained on them, so it cannot be drift. Compared at the **same position**,
+  October 2019 against March 2018, P_2 has PSI **0.005**.
+- **Lesson:** a calendar-month PSI series on this data mixes "where in the customer's history"
+  with "when". Like must be compared with like, which is what the customer view (5.5–5.7) does.
+
+### 5.5 Customer view: training customers as reference, and the noise floor
+
+- **Decision:** the second view compares what the model actually sees, its inputs and its
+  score, one row per customer. The **reference is the training customers as of 2018-03-31**,
+  taken from the 10% dev feature file (`features_asof_2018-03-31_sample10.parquet`, split =
+  train): **32,303 customers**. This settles the second Phase 5 open question.
+- **Why:**
+  - **Training customers:** that is the population the model learned from, and the standard
+    choice. The alternative, the test customers' earliest as-of month, is a population with
+    shorter histories (4.8), not a natural baseline.
+  - **10% sample:** for the reference and the two Kaggle groups all 1,044 inputs are held in
+    pandas for the scan (5.8), and memory is limited. 32,303 customers leave over 3,000 in
+    each decile.
+- **Noise floor:** how much PSI moves from sampling alone. The **held-out test customers at the
+  same date** (68,837) come from the same population as the training customers, so any PSI
+  between them is noise. Their score PSI is **0.0007** and every key input is at about **0.001 or
+  below**. A value near 0.001 means nothing at these sample sizes.
+
+### 5.6 Kaggle's test customers: two groups, features from the same SQL
+
+- **Decision:** `uv run python -m amex.features --source kaggle_test --as-of 2019-10-31 --sample-pct 10`.
+  - `register_sources(con, "kaggle_test")` points the `statements` view at `test.parquet`;
+    everything after it (`statements_clean`, `feature_source`, the four feature blocks,
+    assemble) is the same SQL as in Phase 2.
+  - There are no labels, so instead of the split table `kaggle_test_groups()` writes split =
+    `'kaggle_test_'` + the month of the customer's last statement, and target = NULL. That
+    gives two groups: **2019-04** and **2019-10**.
+  - It runs in an in-memory database (as in 5.3), and `--split` is refused with this source.
+  - `amex.drift` saves their scores to `data/predictions/kaggle_test_sample10.parquet`.
+
+  This settles the third Phase 5 open question: both comparison periods are used, the
+  as-of months of Phase 4 (5.7) and Kaggle's later months.
+- **Why:**
+  - **The same SQL:** the model must see inputs built exactly as in training. A separate
+    pipeline for new data would create differences of its own, which would show up as drift.
+  - **Two groups, by last statement:** `test.parquet` holds 467,966 customers whose last
+    statement is in April 2019 and 456,655 whose last statement is in October 2019, each with
+    about 13 months of history, like the training data. Comparing each group separately
+    compares customers at the same position in their window as the reference (5.4).
+  - **10% sample:** the same md5 sample rule as 2.8, enough for PSI (5.5).
+- **Example:**
+
+  | Run | Customers | Output | Time |
+  |---|---:|---|---:|
+  | Kaggle test, 10% sample | 91,938 (46,700 April + 45,238 October) | `data/features/features_asof_2019-10-31_sample10_kaggle_test.parquet` | 246 s |
+
+### 5.7 Customer result: the score is stable, with one exception to explain
+
+- **Result** (`reports/drift_customers.csv`, `reports/figures/model_08_psi_customers.png`):
+
+  | Compared with training customers, March 2018 | Customers | PSI of score | Largest PSI of the 5 key inputs | Mean score |
+  |---|---:|---:|---:|---:|
+  | Held-out test customers, March 2018 (noise floor) | 68,837 | 0.001 | 0.001 | 0.258 |
+  | Held-out test customers, history up to Feb 2018 | 68,062 | 0.004 | 0.002 | 0.252 |
+  | Held-out test customers, history up to Dec 2017 | 66,344 | 0.023 | 0.011 | 0.235 |
+  | Held-out test customers, history up to Sep 2017 | 64,202 | 0.068 | 0.036 | 0.209 |
+  | Held-out test customers, history up to Apr 2017 | 60,315 | **0.211** | 0.152 (P_2_min) | 0.174 |
+  | Kaggle test, last statement April 2019 | 46,700 | 0.003 | 0.003 | 0.249 |
+  | Kaggle test, last statement October 2019 | 45,238 | **0.066** | 0.006 | 0.249 |
+
+  The reference's own mean score is 0.258. The five key inputs are the top SHAP inputs:
+  P_2_last, P_2_min, B_1_last, D_48_last, P_2_mean (4.10).
+- **Shorter histories:** scoring with older, shorter histories moves the score more and more,
+  up to a moderate **0.211** with history up to April 2017. Most of that is **P_2_min**
+  (0.152): the minimum over 2 statements is higher than the minimum over 13, because there are
+  fewer months in which to hit a low value. This is the input side of the Phase 4 stability
+  decline (4.8), and it confirms that cause 3 there (inputs unlike training) is real.
+- **April 2019 group:** no drift in the score (0.003), 13 months after the training data ends.
+- **October 2019 group:** the five key inputs are stable (≤ 0.006) and the mean score is the
+  same as the April group's (0.249), yet the score's PSI is **0.066**: under 0.1, but about 20
+  times the April group's. Something outside the top five features changed the shape of the
+  score distribution. 5.8 finds it.
+
+### 5.8 Scan of all 1,044 model inputs
+
+- **Decision:** compute the PSI of **every** model input for each Kaggle group against the
+  reference (`all_inputs_psi()`, `reports/drift_all_inputs.csv`, sorted by the larger of the
+  two values). The three source features with the largest PSI (B_29, R_1, D_121) are then added
+  to the statement-month view (5.3), to see when each change began. This settles the fourth
+  Phase 5 open question: the proposed list (top SHAP features plus the score) is kept, but it
+  was not enough on its own.
+- **Why it was added:** the top features were stable, yet the October group's score moved.
+  Watching only the important features assumes that a change in a less important one cannot
+  move the score. Here that assumption was wrong.
+- **Result:**
+
+  | | April 2019 group | October 2019 group |
+  |---|---:|---:|
+  | Inputs with PSI above 0.25 | 35 | 46 |
+  | Inputs with PSI 0.1–0.25 | 16 | 20 |
+  | Source features they come from (above 0.25) | 14 | 16 |
+
+  Most are `diff` and `std` inputs, which measure month-to-month movement. The top of the list:
+
+  | Input | PSI, April 2019 group | PSI, October 2019 group |
+  |---|---:|---:|
+  | B_29_last | 0.003 | 11.27 |
+  | R_1_min | 7.69 | 7.69 |
+  | R_1_last | 6.46 | 6.45 |
+  | D_121_std | 1.86 | 1.45 |
+  | D_59_mean | 1.64 | 1.52 |
+
+  B_29 moves in the October group only, which makes it the candidate for the October score
+  shift; R_1 moves in both groups equally.
+
+### 5.9 Three data-pipeline changes, and how each was confirmed
+
+- **Decision:** for each flagged source, go back to the raw statements and measure what
+  changed and how much it affects the model, rather than just reporting a large PSI
+  (`reports/drift_checks.json`).
+- **B_29: filled in from June 2019.**
+  - **What:** missing on **92–94%** of statements in every month up to May 2019, present on
+    **every** statement from June 2019 (missing on 0.03% in June 2019). Statement-month PSI
+    jumps from 0.001 (May 2019) to **10.22** (June 2019). The April 2019 group's window ends
+    before June 2019, which is why only the October group is affected.
+  - **Why PSI is so large:** mostly the missing bin. The reference has 94.1% of customers with
+    B_29_last missing, the October group 0.004% (floored to 0.01%). That bin alone contributes
+    (0.0001 − 0.941) x ln(0.0001/0.941) ≈ 8.6 of B_29_last's 11.27.
+  - **How it was proved to cause the score shift (`b29_what_if()`):** set the 6 B_29 inputs
+    of the October group back to missing, as they would have been before June 2019, and rescore
+    with the unchanged model. The score PSI falls from **0.066 to 0.005**, close to the April
+    group's 0.003. Changing one thing and watching the effect disappear is stronger evidence
+    than a correlation between two PSI values.
+  - **Why a feature with 0.5% of SHAP importance can do this:** the model learned what a
+    present B_29 means from the roughly 6% of training customers who had one. In October 2019
+    every customer goes down that branch of the trees.
+- **R_1: noise removed at the file boundary.**
+  - **What:** the change happens exactly where `train.parquet` ends: statement-month PSI is at
+    most 0.035 in the training months and **6.68** in April 2018, the first month of the test
+    file. In training, small values carry noise of **0.0006–0.009**; in the test file they are
+    **exactly 0**. Large values are unchanged (95th percentile about 0.50 in both). This is a
+    difference in how the two files were produced, not in the customers.
+  - **Effect on the model (`r1_noise_splits()`):** **187 of the model's 352 splits** on R_1's
+    last, min, max and mean inputs have a threshold inside the band (0, 0.01). More than half
+    of those splits separate customers by noise. Yet the April 2019 group's score PSI is only
+    **0.003**, so the overall effect on the score distribution is small. R_1 carries 2.1% of
+    SHAP importance.
+- **D_121 (and D_115, D_118, D_119): more month-to-month noise.**
+  - **What:** the values are unchanged (median 0.595 in training vs 0.602 in the test file),
+    but the month-to-month variation is larger: the std across a customer's statements has
+    median **0.0068** in training vs **0.0083**. Only the `std` and `diff` inputs move.
+    D_121 carries 0.8% of SHAP importance.
+- **Two more file-level differences:**
+  - **D_59** is stored as an 8-bit integer (TINYINT) in `train.parquet` and a 16-bit integer
+    (SMALLINT) in `test.parquet`, with a maximum of **968** in the test file against **108** in
+    training: an encoding change, also visible in the scan (D_59_mean 1.64).
+  - **D_86** contains −1 (missing) only in `test.parquet` (1,067 rows). It is now in the
+    `NULLIF` list of `01_statements_clean.sql`, like the other 55 columns. Training features do
+    not change, because train has no −1 in D_86.
+- **Example (what to tell a data team):**
+
+  | Source | Largest PSI | What changed | Effect on the score |
+  |---|---:|---|---|
+  | B_29 | 11.3 | missing → always present, from June 2019 | October group 0.066 → 0.005 without it |
+  | R_1 | 7.7 | small values: noise → exactly 0, from April 2018 | 187 of 352 level splits sit in the removed band; score PSI 0.003 |
+  | D_121 | 1.9 | larger month-to-month noise | only std and diff inputs |
+
+### 5.10 What this means for production monitoring, and the limits
+
+- **For this model:** the population it scores in 2019 looks like the one it was trained on,
+  in the important features and in the score. The October 2019 group's shift has one
+  identified cause with a measured size.
+- **What a production monitor should do, based on this:**
+  1. **PSI on the score and on every input**, each scoring run, against a fixed training
+     reference whose bin edges are stored, not recomputed.
+  2. **Measure the noise floor** with a held-out sample from the reference period, so an
+     alert level means something at the actual sample size. 0.066 is far above a floor of
+     0.001 and worth a look, even though it is under 0.1.
+  3. **Go from a large PSI to the raw data,** month by month, to find when and where the change
+     started. Here every large value was a change in how data was produced (a field filled
+     in, noise removed, a type changed), not a change in customers.
+  4. **Check the data before the model sees it:** types, missing shares, allowed values and
+     precision per column (a data contract with the team that produces it). That would have
+     caught D_59, D_86, B_29 and R_1 before scoring.
+  5. **Make the model robust to such changes:** rounding R_1 and similar noisy features before
+     training would stop the model splitting on noise.
+  6. **Track real performance once labels arrive** (120 days after the statement).
+- **Limits:**
+  - **No labels** for the later months: PSI shows that the inputs moved, not whether accuracy
+    fell. A stable PSI does not prove accuracy held either: the link between features and
+    default could change while the inputs look the same (concept drift).
+  - **0.066 is below the usual alert level,** so a monitor using only the rule of thumb would
+    not have flagged the October group.
+  - **Sample sizes:** both Kaggle groups are 10% samples (about 46,000 customers each) and the
+    reference is a 10% sample of training customers (32,303). Sampling noise in PSI at these
+    sizes is about 0.001.
+  - **One variable at a time:** PSI compares each input's own distribution. A change in how
+    inputs move together would not show up.
+
+### Problems hit in Phase 5
+
+| Problem | Cause | Fix |
+|---|---|---|
+| The view over both statement files failed to build | D_59 is TINYINT in `train.parquet` but SMALLINT in `test.parquet`, and the value 376 could not be cast to TINYINT | `union_by_name = true`, which matches columns by name and widens the type; the type difference itself was reported as a finding (5.9) |
+| D_86 has −1 values in the test file | −1 means missing, but D_86 never contains −1 in `train.parquet`, so it was not in the Phase 0 `NULLIF` list | Added D_86 to the list; training features are unchanged |
+| Background run logs were flooded with progress bars | DuckDB draws a progress bar for long queries, and redirected to a file every redraw becomes text | `SET enable_progress_bar = false` in `connect()` |
+| The first draft of the customer table reported the mean real-world probability | That mean was taken over an unweighted sample. A population rate needs each non-defaulter weighted 20, which needs labels, and Kaggle's test file has none, so the number was neither the sample nor the population rate | Report the mean score on the sample scale instead: every group is scored the same way, so it is comparable across groups |
+| The report first gave D_59's maxima as 960 vs 100 | They came from two single months, not from the whole files | Corrected to the whole-file maxima, 968 (test) vs 108 (train), found by re-checking report numbers against the data |
+
+### Interview questions: Phase 5
+
+1. **"What is PSI, and why use the deciles of the reference for the bins?"**
+   It compares two distributions bin by bin: the sum of (actual share − expected share) x
+   ln(actual / expected). It is 0 for identical distributions and grows with the shift. Deciles
+   of the reference give every bin about 10% of the reference, so no share is tiny enough to
+   blow up the log, and fixing the edges once means every later period is measured on the
+   same scale. Rule of thumb: under 0.1 stable, over 0.25 significant.
+
+2. **"Why a separate bin for missing values?"**
+   In this data missingness predicts default, and a field that stops being missing is a real
+   change to what the model sees. With missing values dropped, B_29 going from 94% missing to
+   always present would have been almost invisible; with its own bin it gives a PSI of 11.
+
+3. **"Your five most important features were stable, yet the score moved. How?"**
+   The score depends on all 1,044 inputs. In the October 2019 group the top five stayed under
+   0.006, but B_29, which has only 0.5% of SHAP importance, went from mostly missing to always
+   present, so every customer went down a branch of the trees that only about 6% of training
+   customers took. That is why I scan every input, not only the important ones.
+
+4. **"How did you prove B_29 caused the shift, rather than just coinciding with it?"**
+   A what-if: I set the October group's 6 B_29 inputs back to missing, as before June 2019,
+   and rescored with the same model. The score PSI fell from 0.066 to 0.005, about the April
+   group's 0.003. Changing one thing and seeing the effect disappear is much stronger than
+   noticing two PSI values are both high.
+
+5. **"R_1 has a PSI of 7.7. If the score PSI is only 0.003, is it a problem?"**
+   Not for the score distribution as a whole, but it is a warning. R_1's small values carry
+   noise in the training file and are exactly 0 in the later file, and 187 of the model's 352
+   splits on R_1's level inputs sit inside that noise band, so the model learned noise. A
+   stable distribution can still hide individual customers whose scores moved. I'd round R_1
+   before training and add a precision check on incoming data.
+
+6. **"Why does PSI rise when you score customers with shorter histories?"**
+   The inputs summarise the history, and a shorter history changes them: the minimum P_2 over
+   2 statements is higher than over 13, because there are fewer chances to hit a low value. So
+   with history up to April 2017 P_2_min has PSI 0.152 and the score 0.211. The model is seeing
+   inputs unlike its training data, which is part of why performance declines in Phase 4.
+
+7. **"What would you set up to monitor this model in production?"**
+   PSI on the score and every input each run, against a fixed training reference with stored
+   bin edges; alert levels checked against a measured noise floor, since 0.066 was 20 times
+   the other group but under 0.1; schema and data checks before scoring (types, missing
+   shares, allowed values, precision); a drill-down by month to find where a change starts;
+   and real performance tracking once labels arrive after 120 days.
+
+8. **"What can't PSI tell you?"**
+   Whether accuracy changed: it needs no labels, so it can only say the inputs moved. A stable
+   PSI also doesn't prove the model still works, because the relationship between features and
+   default can change while the inputs look the same. It looks at one variable at a time, so it
+   misses changes in how features move together. And its value depends on the bins and the
+   sample size, so a fixed threshold like 0.1 is only a rule of thumb.
+
+---
+
+## Open decisions for Phase 6
 
 | Question | Proposal | Status |
 |---|---|---|
-| PSI definition and binning | PSI = Σ (a_i − e_i) x ln(a_i / e_i) over bins, where e_i is the reference period's share of customers in bin i and a_i the comparison period's. Bins = **deciles of the reference distribution**, fixed once on the reference period and reused for every comparison (so the reference has 10% in each). Missing values get their own bin, since missingness carries signal (1.7). A small **epsilon** replaces empty bins so the log stays finite | Proposed |
-| Reference period | **Training customers as of 2018-03-31** (what the model learned from; the file already exists), or the **earliest as-of month** of the test customers | Open: training as of 2018-03-31 is the more standard choice |
-| Comparison periods | (1) The test customers' as-of months from Phase 4 (features and scores already saved). Caveat: these mix drift with shorter histories (4.8). (2) Kaggle's unlabelled `test.parquet`, later months (0.4): genuine later data, but it needs features built on `test.parquet` with the same SQL | Proposed |
-| Which features | The top SHAP features **P_2_last, P_2_min, B_1_last, D_48_last, P_2_mean**, plus the **model score** itself | Proposed |
-| Alert thresholds | Common rule of thumb: PSI **< 0.1** stable, **0.1–0.25** moderate shift, **> 0.25** significant shift | Proposed |
+| What the Streamlit app reads | Only the committed reports (`reports/*.csv`, `reports/*.json`), `data/explain/top_customers_shap.parquet` and the prediction files in `data/predictions/`. **No model training or feature building in the app** | Proposed |
+| Which customers to list | The **1,000 highest-risk test customers**, whose SHAP drivers are already saved (4.11): pick one, see its score, real-world probability and top 10 drivers as bars that add up to the score | Proposed |
+| Threshold slider | A slider on the **real-world probability**, using validation or test predictions, showing precision, recall, flag rate and expected cost per 1,000 from the **same `cost_curve()`** as Phase 4. Costs start from `config.yaml` (10 : 1) and can be edited in the sidebar | Proposed |
+| Drift page | PSI charts from `reports/drift_statement_months.csv` and `reports/drift_customers.csv` | Proposed |
+| Speed | Load every file once with `st.cache_data` | Proposed |
+| Data the app needs | Kaggle customer IDs are hashed, but the raw data still cannot be redistributed, so the app reads local gitignored files and needs the pipeline to have been run first. It should say so clearly if a file is missing | Proposed |
