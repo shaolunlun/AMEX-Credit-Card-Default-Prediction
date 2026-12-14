@@ -13,7 +13,8 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 [Phase 3: metric, baseline and LightGBM](#phase-3-metric-baseline-and-lightgbm) ·
 [Phase 4: threshold, test results, stability and SHAP](#phase-4-threshold-test-results-stability-and-shap) ·
 [Phase 5: drift monitoring with PSI](#phase-5-drift-monitoring-with-psi) ·
-[Open decisions](#open-decisions-for-phase-6)
+[Phase 6: Streamlit dashboard](#phase-6-streamlit-dashboard) ·
+[Open decisions](#open-decisions-for-phase-7)
 
 ---
 
@@ -1810,13 +1811,328 @@ October 2019 shift. Full write-up in `reports/drift.md`.
 
 ---
 
-## Open decisions for Phase 6
+## Phase 6: Streamlit dashboard
+
+Headline: `uv run streamlit run app/streamlit_app.py` opens a four-tab dashboard on files the
+pipeline has already written: individual customers with SHAP drivers that add up to their
+score, a threshold slider with editable costs, the PSI drift results, and notes on the data.
+It trains nothing and builds no features. A test checks that its threshold numbers equal the
+Phase 4 test results, and a headless run of the whole app is part of the test suite
+(40 tests pass).
+
+### 6.1 The app reads only pipeline outputs, and names the command for any missing file
+
+- **Decision:** the app reads ten files: the test and validation predictions, the SHAP
+  drivers (`data/explain/top_customers_shap.parquet`), `threshold.json`, `test_results.csv`,
+  `test_summary.json` and the four drift outputs (`test_summary.json` was added to the list in
+  Phase 7, after the decision-log review found the headline read it unchecked). Each file is listed in `REQUIRED` in `src/amex/dashboard.py`
+  next to the command that writes it. Before drawing anything, the app calls
+  `missing_files()`; if any file is missing it shows an error, the commands to run (each one
+  once, sorted), the missing file names, and stops (`st.stop()`). This settles the first and
+  sixth Phase 6 open questions.
+- **Why:**
+  - **No training or feature building in the app:** the full feature run alone took 502 s
+    (2.10), and loading the training matrix peaked at 1.59 GB of memory (3.2). Reading saved
+    outputs also means the app shows the same numbers as the reports, because they come from
+    the same files.
+  - **A clear message instead of a crash:** the raw data cannot be redistributed (0.7), so on
+    a fresh clone every one of these files is missing. A `FileNotFoundError` traceback tells a
+    reviewer nothing; the exact command tells them what to do.
+- **Example** (`src/amex/dashboard.py`, shortened):
+  ```python
+  REQUIRED = {
+      PRED_DIR / "test_lgbm.parquet": "uv run python -m amex.evaluate --split test",
+      SHAP_FILE: "uv run python -m amex.explain",
+      path("reports_dir") / "drift_customers.csv": "uv run python -m amex.drift",
+      ...
+  }
+  ```
+  With only the drift step not yet run, the page shows one command,
+  `uv run python -m amex.drift`, and lists the four drift files it will write.
+
+### 6.2 A Streamlit-free data layer that reuses Phase 4's `cost_curve()`
+
+- **Decision:** all loading and calculation lives in `src/amex/dashboard.py`, which does not
+  import Streamlit. `app/streamlit_app.py` only lays out widgets, tables and charts. The
+  threshold numbers come from `threshold_table()`, which is simply `cost_curve()` from
+  `src/amex/threshold.py` (4.2), with `to_population_prob()` and `bayes_threshold()` from the
+  same module.
+- **Why:**
+  - **Testable:** plain pytest can call the data functions without starting a server or a
+    browser.
+  - **One implementation of the cost:** if the app had its own cost formula, the two could
+    drift apart and the dashboard would quietly disagree with the report. Reusing the function
+    makes agreement the default, and a test checks it.
+- **Example** (`tests/test_dashboard.py`): at the chosen threshold with costs 10 : 1 on test,
+  the dashboard's recall must equal `reports/test_results.csv` within 1e-5 and its cost per
+  1,000 within 1e-3. Both hold: recall **68.6%**, cost **86.6**.
+  ```python
+  curve = dash.threshold_table(y, p, 10, 1)
+  s = dash.threshold_summary(curve, dash.chosen_threshold(), 10, 1)
+  assert s["recall"] == pytest.approx(phase4.recall, abs=1e-5)
+  assert s["cost"] == pytest.approx(phase4.cost_per_1000, abs=1e-3)
+  ```
+
+### 6.3 Every load cached with `st.cache_data`
+
+- **Decision:** five small wrappers in the app, each decorated with `@st.cache_data`:
+  `load_customers()`, `load_drivers(customer_id)`, `load_curve(split, c_fn, c_fp)`,
+  `load_drift()` and `load_headline()`. This settles the fifth Phase 6 open question.
+- **Why:** Streamlit reruns the whole script from the top after every click. Without a cache,
+  every move of the slider would reread the parquet files and recompute the cost curve over
+  68,837 customers. `st.cache_data` stores the result per set of arguments, so a cost curve
+  is computed once per (split, costs) combination, and moving the slider only looks up one row
+  in it. It also hands back a copy of the cached data each time, so code further down the
+  script cannot change the cached table by accident.
+- **Example:**
+
+  | User action | What runs again |
+  |---|---|
+  | Moves the threshold slider | only the lookup of that threshold's row (`threshold_summary()`) |
+  | Changes the missed-defaulter cost from 10 to 20 | one new `cost_curve()` for that split, then cached |
+  | Picks another customer | that customer's drivers, once |
+
+### 6.4 Layout: four headline tiles, a cost sidebar and four tabs
+
+- **Decision:**
+  - **Tiles** (from `test_results.csv` and `test_summary.json`): Amex metric on test 0.789
+    (+0.081 vs logistic regression), ROC-AUC 0.961, defaulters caught at the chosen threshold
+    68.6%, cost per 1,000 customers (at 10:1) 86.6 (−85.1 vs approving everyone).
+  - **Sidebar:** the two costs (6.8).
+  - **Tabs:**
+
+    | Tab | Shows | Reads |
+    |---|---|---|
+    | Highest-risk customers | two customer lists; one customer's SHAP drivers (6.5, 6.6) | `top_customers_shap.parquet` |
+    | Threshold and cost | slider, five numbers, cost and trade-off charts (6.7) | test or validation predictions, `threshold.json` |
+    | Drift (PSI) | statement-month chart, customer-group table, largest input shifts (6.9) | the four drift outputs |
+    | About the data | the 5% sample, the model, the limits | nothing (text) |
+- **Why:** each tab answers one question a user would ask: who is risky and why, where to draw
+  the line and what it costs, whether the data still looks like the training data, and what
+  the numbers can and cannot be trusted for. The tiles give the answer in one line before any
+  of that.
+
+### 6.5 Two customer lists: the 1,000 highest-risk, and the 500 closest to the threshold
+
+- **Decision:** `amex.explain` now saves SHAP drivers for two groups of test customers (the
+  `group` column): the **1,000 highest-risk** (as in 4.11) and the **500 whose real-world
+  probability is closest to the 0.097 threshold**, chosen from everyone outside the top 1,000.
+  `risk_rank` is now each customer's rank among all 68,837 test customers. A radio button
+  switches between the lists. This changes the second Phase 6 open question, which proposed
+  the highest-risk list only.
+- **Why the second list:** the 1,000 highest-risk customers are not instructive. They all
+  score near 1 (real-world probability 0.931–0.998), 99.8% of them defaulted, and their
+  explanations look alike (high D_39, P_2 at or below zero; 4.11). Nobody needs a model to
+  reject them. The decisions that matter, and the ones a credit officer would review, are at
+  the threshold, where a small change in an input flips the decision.
+- **A calibration check for free:** the near-threshold customers have real-world probability
+  0.092–0.101, which is **0.670–0.693 on the sample scale** (the odds are 20 times higher;
+  4.2). Converting the threshold itself: real odds 0.097 / 0.903 = 0.107, x 20 = 2.15 sample
+  odds, 2.15 / 3.15 = **0.68**. If the model is calibrated, about 68% of these customers
+  should have defaulted in the sample. **67.4%** did.
+- **Example** (`data/explain/top_customers_shap.parquet`):
+
+  | List | Customers | Rank among 68,837 | Real-world probability | Sample probability | Actually defaulted (sample) |
+  |---|---:|---:|---:|---:|---:|
+  | Highest risk | 1,000 | 1–1,000 | 0.931–0.998 | 0.996–1.000 | 99.8% |
+  | Near threshold | 500 | 13,682–14,181 | 0.092–0.101 | 0.670–0.693 | 67.4% |
+
+  At the real-world mix (each of the 163 non-defaulters counted 20 times), the near-threshold
+  group's default rate is 337 / (337 + 3,260) = 9.4%, inside its predicted range.
+
+### 6.6 SHAP bars that add up to the score
+
+- **Decision:** for the selected customer, a bar chart of the top 10 drivers in log-odds,
+  labelled "feature = value" (or "missing"), orange for "towards default" and blue for "away
+  from default", the same colours as defaulter and non-defaulter everywhere else (1.9). Under
+  the chart, one line adds it up:
+
+  **average customer (base value) + top 10 inputs + other 1,034 inputs = log-odds →
+  probability on the sample → probability at the real-world default rate.**
+- **Why:**
+  - **A top-10 chart alone does not add up.** The other 1,034 inputs together can move the
+    score a lot; without that term a user cannot tell how much of the score the bars explain.
+    The "other" column was saved for this reason in 4.11.
+  - **Log-odds is the scale where SHAP adds.** Probabilities do not add; log-odds do. So the
+    sum is done in log-odds and converted only at the end: sigmoid for the sample probability,
+    then the prior correction for the real-world one.
+  - **The bars are the same on both scales.** The prior correction subtracts ln(20) from every
+    customer's log-odds, which only moves the base value (4.9). So the bars need no
+    conversion; only the final number does.
+- **Check:** `test_drivers_add_up_to_the_customers_probability` takes one customer from each
+  list, adds the parts, converts, and compares with the probability saved by `amex.explain`
+  (relative tolerance 1e-6). It also checks there are exactly 10 drivers.
+- **Example** (a typical near-threshold customer, using the median of each part over the 500):
+  base value **−2.88** + top 10 **+2.38** + other 1,034 **+1.27** = **+0.77** log-odds →
+  sample probability 1 / (1 + e^−0.77) = 0.68 → real-world about 0.097, right at the threshold.
+
+### 6.7 Threshold slider: log-spaced, on the real-world probability
+
+- **Decision:** a `select_slider` whose options come from `dashboard.threshold_options()`:
+  160 values spaced evenly on a log scale from 0.005 to 0.6, rounded to 3 significant figures,
+  plus the chosen threshold (161 in all). It starts at the chosen 0.097. A radio button picks
+  test or validation customers. Five numbers update with it:
+  1. **customers flagged**, at the real-world mix (non-defaulters x 20);
+  2. **recall**, the share of all defaulters flagged;
+  3. **precision at the real-world mix**, with the sample precision in the tooltip (4.6);
+  4. **expected cost per 1,000**, with its gap to the cheapest threshold on these customers;
+  5. **the cost of approving everyone**, the do-nothing comparison.
+
+  Two charts on a log threshold axis from 0.002 to 1: the cost curve with its cheapest point
+  marked, and recall, precision and share flagged. A solid line marks the slider, a dashed one
+  the chosen 0.097. This settles the third Phase 6 open question.
+- **Why:**
+  - **Log spacing:** the cheapest thresholds for cost ratios from 5 : 1 to 50 : 1 lie between
+    0.018 and 0.173 (4.4). Most of the useful range is 0.01–0.2, a small corner of [0, 1]. A
+    linear slider in steps of 0.01 would jump straight from 0.09 to 0.10. With log spacing each
+    step is about 3% larger than the one before, so there are about 100 positions between 0.01
+    and 0.2.
+  - **The options live in `dashboard.py`,** not in the app: a `select_slider` only accepts
+    values from its list, so the app test reads the same list to pick a valid value.
+  - **Real-world probability, real-world counts:** precision and share flagged are what a
+    lender would see, not the 25.9%-default sample (4.2).
+- **Example** (test, costs 10 : 1):
+
+  | | Threshold | Flagged | Recall | Precision real mix (sample) | Cost per 1,000 |
+  |---|---:|---:|---:|---:|---:|
+  | Approve everyone | – | 0% | 0% | – | 171.7 |
+  | Slider at the chosen value | 0.097 | 4.4% | 68.6% | 26.5% (87.8%) | 86.6 (+0.3 vs cheapest) |
+  | Cheapest on test | 0.087 | | | | 86.3 |
+
+  The chosen threshold, fixed on validation, costs only 0.3 per 1,000 more than the best
+  threshold found by looking at test, which confirms again that it transfers (4.5).
+
+### 6.8 Costs editable in the sidebar, with the Bayes threshold shown
+
+- **Decision:** two number inputs, "approve a customer who defaults" and "reject a customer
+  who would have paid", starting from `config.yaml` (10 and 1). The sidebar shows the ratio
+  and the Bayes threshold c_fp / (c_fp + c_fn) (4.3). The threshold tab recomputes the cost
+  curve with these costs and prints the cheapest threshold on the chosen customers next to the
+  Bayes threshold. The dashed line stays at 0.097, chosen at 10 : 1.
+- **Why:** the 10 : 1 ratio is our assumption (4.1). A lender has its own numbers; the useful
+  thing is to let them type them in and see the threshold and cost move, instead of asking
+  them to trust ours. Showing the empirical cheapest threshold next to the Bayes threshold is
+  the calibration check of 4.3, live: if the two disagree badly at some ratio, the
+  probabilities are not to be trusted there.
+- **Example** (test, costs 20 : 1): cheapest threshold **0.047**, Bayes **0.048**. Leaving the
+  slider at 0.097 now costs 140.5 per 1,000 against 126.8 at the cheapest threshold, and
+  approving everyone costs 343.4. The headline tile still shows the cost at 10 : 1 and says so
+  in its label (problems table).
+
+### 6.9 Drift tab: features to choose, a log option, fixed colours
+
+- **Decision:**
+  - **Statement-month chart** (`drift_statement_months.csv`): a multiselect of the eight
+    source features in the file (P_2, D_48, D_39, B_4, B_1, B_29, R_1, D_121); the five key
+    features are selected at the start. Dashed lines at 0.1 and 0.25, and a vertical line
+    where the training file ends (March 2018).
+  - **Optional log scale:** a toggle switches the y axis to a symmetric log scale
+    (`symlog`, roughly linear below 0.01), with ticks at 0, 0.01, 0.05, 0.1, 0.25, 1, 5 and 10.
+  - **Fixed colours:** the colour scale's domain is all eight features in file order, so P_2
+    keeps its colour whatever else is selected; the legend lists only the selected features.
+  - **Customer-group table** (`drift_customers.csv`): the seven comparison groups with their
+    score PSI and the PSI of the five key inputs, shaded from white to blue between 0 and 0.3.
+  - **The B_29 what-if** as a caption, read from `drift_checks.json`: the October 2019 group's
+    score PSI of 0.066 falls to 0.005 with B_29 set back to missing (5.9).
+  - **Largest shifts:** the top 15 of the 1,044-input scan (`drift_all_inputs.csv`).
+
+  This settles the fourth Phase 6 open question, adding the input scan and the what-if.
+- **Why:**
+  - **Log option:** B_29 and R_1 reach PSI 6–11, while the key features stay under 0.1. On a
+    linear axis the key features are flat lines along the bottom. A plain log axis cannot show
+    the reference month, whose PSI is exactly 0; symlog is linear near 0 and logarithmic
+    above, so both fit. It is optional because a linear axis is easier to read for most users.
+  - **Fixed colours:** by default Altair hands out colours in the order of the features
+    present, so removing one feature would recolour the others and a user comparing two
+    selections would be misled.
+  - **The what-if caption:** a large PSI on its own invites the wrong conclusion ("the
+    customers changed"). The caption gives the explanation and its evidence in one sentence.
+- **Example:** with only P_2 and B_29 selected, P_2 keeps the first colour of the palette and
+  B_29 the sixth, and the legend shows just those two.
+
+### 6.10 Light theme pinned, and a headless test of the whole app
+
+- **Decision:** `.streamlit/config.toml` sets `base = "light"`. `test_app_runs_without_errors`
+  runs the real app with Streamlit's `AppTest` (no browser): it checks there is no exception
+  and that there are 4 tabs, then moves the threshold slider to another option, switches to
+  validation customers, reruns, and checks again that there is no exception and that the
+  "Customers flagged" number is shown.
+- **Why:**
+  - **Light theme:** Streamlit follows the viewer's system theme by default. The chart text
+    colours and palette (from `amex.plotting`, as in every report figure) are chosen for a
+    white background and were hard to read on the dark one.
+  - **Headless test:** the data-layer tests cannot catch an error in the app script itself,
+    such as a wrong column name in a table. `AppTest` executes the script as Streamlit would,
+    including widget changes.
+- **Example:** the three dashboard tests are skipped, not failed, when the pipeline outputs are
+  missing (`pytest.mark.skipif(bool(dash.missing_files()), ...)`), so the suite still runs on
+  a fresh clone without data.
+
+### Problems hit in Phase 6
+
+| Problem | Cause | Fix |
+|---|---|---|
+| `AppTest` could not find the app | `AppTest.from_file` resolves a relative path against the **test file's** folder, not the folder pytest was started from | Build the path from the project root: `ROOT / "app" / "streamlit_app.py"` |
+| The running app raised `AttributeError` for a new function in `amex.dashboard` | On a code change Streamlit reruns the app script, but it does not reload package modules that were already imported | Restart the server after changing `amex` code. Tests were unaffected, because each pytest run starts a new process |
+| The browser pane showed Streamlit's dark theme, with chart text hard to read | Streamlit follows the system theme; the chart colours assume a light background | Pinned `base = "light"` in `.streamlit/config.toml` |
+| The threshold slider was too coarse where it matters | A linear slider over [0, 1] has only a few steps between 0.01 and 0.2 | A log-spaced `select_slider`; its options live in `dashboard.threshold_options()` so the test can use them (6.7) |
+| Chart curves started to the left of the plot | The cost curve includes thresholds near 0, below the log axis's lower limit of 0.002 | The thinned curve for charts (`curve_for_chart()`) now starts at 0.002 |
+| Table columns and a chart legend were cut off | The default column widths, long labels and a one-row legend did not fit the two-column layout | Set column widths, shortened labels ("Defaulted"), and a 3-column legend |
+| The drift legend listed all eight features even when fewer were shown | The legend follows the colour scale's domain, which is fixed to all eight features (6.9) | Kept the fixed domain for the colours, but set the legend's values to the selected features |
+| The headline cost tile stayed the same when the sidebar costs changed | It reads the Phase 4 test result, computed at 10 : 1 | Its label now says "(at 10:1)"; the threshold tab shows the cost at the sidebar's costs |
+| The near-threshold customers' top drivers almost all point towards default, which looked like a bug | Expected: the base value is −2.88 log-odds (sample probability about 0.05), and reaching the threshold, about +0.76, takes several pushes towards default. On average 9.2 of the 10 bars are orange | No fix needed; the explanation is in 6.6 and the bars add up (tested) |
+
+### Interview questions: Phase 6
+
+1. **"How do you know the dashboard shows the same numbers as your report?"**
+   It doesn't compute them separately. The app's data layer calls the same `cost_curve()`
+   function that produced the Phase 4 results, on the same saved predictions, and a test
+   checks that at the chosen threshold the dashboard's recall and cost per 1,000 equal the
+   values in `reports/test_results.csv`: 68.6% and 86.6.
+
+2. **"Why did you separate the data layer from the Streamlit code?"**
+   So it can be tested with plain pytest, without a server. All loading and calculation is in
+   a module that doesn't import Streamlit; the app only draws. It also keeps one copy of the
+   business logic, so the app can't drift away from the pipeline. On top of that, one headless
+   `AppTest` runs the whole script, including moving the slider, to catch errors in the layout
+   code.
+
+3. **"Why show customers near the threshold rather than only the riskiest?"**
+   The 1,000 riskiest all score near 1 and 99.8% of them defaulted, so their explanations
+   teach nothing and nobody needs a model to reject them. The near-threshold customers are
+   where a small change flips the decision, which is what a credit officer would review. They
+   also gave a calibration check: 0.097 at the real-world mix is about 0.68 on the sample
+   scale, and 67.4% of them defaulted.
+
+4. **"What do the SHAP bars mean, and why do they add up?"**
+   Each bar is how much one input moved this customer's log-odds of default away from the
+   average customer's. SHAP values are additive by construction: base value plus all
+   contributions equals the model's raw score. I show the top 10 plus one term for the other
+   1,034 inputs, so the line adds up exactly, then convert to a probability on the sample
+   and at the real-world default rate. A test checks the sum against the saved probability.
+
+5. **"How should a business user use the cost inputs?"**
+   Put in what a missed defaulter and a wrongly rejected good customer actually cost them, for
+   example 20 and 1. The tab then shows the cheapest threshold for those costs, here 0.047 on
+   test, next to the theoretical one, 0.048, and what any other threshold would cost compared
+   with it. They should pick a threshold on validation customers and only confirm it on test,
+   as I did, and remember the ratio is a judgement, so it's worth looking at a range.
+
+6. **"What would you add before putting this in front of real credit officers?"**
+   Authentication and role-based access, since it shows individual customers. An audit log of
+   who looked at what and which decisions were made. The model version and data date on every
+   page. Monitoring with alerts rather than a tab someone has to open: PSI on the score and
+   inputs each scoring run. And reason codes that meet adverse-action rules: SHAP values on
+   anonymised features aren't an explanation you can send a customer, so they'd need mapping
+   to approved, plain-language reasons and a legal review.
+
+---
+
+## Open decisions for Phase 7
 
 | Question | Proposal | Status |
 |---|---|---|
-| What the Streamlit app reads | Only the committed reports (`reports/*.csv`, `reports/*.json`), `data/explain/top_customers_shap.parquet` and the prediction files in `data/predictions/`. **No model training or feature building in the app** | Proposed |
-| Which customers to list | The **1,000 highest-risk test customers**, whose SHAP drivers are already saved (4.11): pick one, see its score, real-world probability and top 10 drivers as bars that add up to the score | Proposed |
-| Threshold slider | A slider on the **real-world probability**, using validation or test predictions, showing precision, recall, flag rate and expected cost per 1,000 from the **same `cost_curve()`** as Phase 4. Costs start from `config.yaml` (10 : 1) and can be edited in the sidebar | Proposed |
-| Drift page | PSI charts from `reports/drift_statement_months.csv` and `reports/drift_customers.csv` | Proposed |
-| Speed | Load every file once with `st.cache_data` | Proposed |
-| Data the app needs | Kaggle customer IDs are hashed, but the raw data still cannot be redistributed, so the app reads local gitignored files and needs the pipeline to have been run first. It should say so clearly if a file is missing | Proposed |
+| README for a recruiter | Rewrite the top of `README.md` for someone with two minutes: **problem** (predict card default within 120 days of the last statement), **data** (458,913 labelled customers, 5.5M monthly statements, non-defaulters subsampled to 5%), **approach** (DuckDB SQL features, logistic regression baseline, LightGBM, cost-based threshold, SHAP, PSI, dashboard), **results table** from `reports/test_results.csv` and `reports/models.md` (below), **limitations** (assumed costs, labels only up to March 2018, SHAP is not causal, drift only on 10% samples), **how to run** (the existing command list) | Proposed |
+| Results table | Logistic regression vs LightGBM: validation Amex 0.7176 vs 0.7929; test Amex 0.7085 vs **0.7891**, ROC-AUC 0.9402 vs 0.9608; at each model's validation threshold (10 : 1) recall 63.6% vs **68.6%**, real-world precision 18.8% vs 26.5%, cost per 1,000 109.7 vs **86.6** (approve everyone 171.7). LightGBM minus baseline: +0.081 Amex (95% CI 0.075 to 0.087) | Proposed |
+| Final tests and cleanup | Remove unused helpers (`files_present()` and `report_link()` in `dashboard.py` are never called); add `test_summary.json` to `REQUIRED`, since `headline()` reads it; move the `import json` inside `explain.main()` to the top; check that every stage runs in README order from a fresh clone (`uv sync` → … → `pytest`), and that the dashboard tests skip cleanly without data | Proposed |
+| Two resume bullets | Only real numbers, e.g. (1) "Built a credit-default model on 458,913 Amex customers (5.5M statements) with DuckDB SQL features and LightGBM: Amex metric 0.789 on held-out test vs 0.709 for a logistic-regression baseline; a cost-based threshold catches 68.6% of defaulters and halves expected cost against approving everyone (86.6 vs 171.7 per 1,000 customers)." (2) "Added SHAP explanations, PSI drift monitoring on later unlabelled data (traced a 0.066 score shift to one field filled in from June 2019; 0.005 without it) and a tested Streamlit dashboard whose numbers are checked against the report." | Proposed |
