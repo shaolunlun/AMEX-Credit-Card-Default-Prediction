@@ -1,0 +1,26 @@
+{
+  "test_customers": 68837,
+  "default_rate_sample": 0.2589305170184639,
+  "bootstrap_resamples": 200,
+  "lgbm_minus_logreg": {
+    "amex": 0.080626179931919,
+    "amex_ci95": [
+      0.0753201818152725,
+      0.08672706119033341
+    ],
+    "cost_per_1000": -23.119516339718174,
+    "cost_per_1000_ci95": [
+      -25.56137570859191,
+      -21.321232753501135
+    ]
+  },
+  "cost_per_1000_approve_everyone": 171.70094134964032,
+  "costs": {
+    "approve_defaulter": 10.0,
+    "reject_good": 1.0
+  },
+  "thresholds_from_validation": {
+    "logreg": 0.07965502106389791,
+    "lgbm": 0.09683009923412204
+  }
+}

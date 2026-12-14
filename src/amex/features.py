@@ -2,7 +2,7 @@
 
     uv run python -m amex.features --sample-pct 10      # dev run on 10% of customers
     uv run python -m amex.features                      # full data
-    uv run python -m amex.features --as-of 2017-12-31   # as of an earlier month (Phase 4)
+    uv run python -m amex.features --as-of 2017-12-31 --split test   # earlier month, test customers (Phase 4)
 
 Each block in sql/features/ is written straight from DuckDB to parquet, then the blocks are
 joined on customer_ID into one file: data/features/features_asof_<date>[_sample<pct>].parquet.
@@ -47,8 +47,17 @@ def block_sql(file: str, numeric: list[str], categorical: list[str]) -> str:
     return read_sql(f"features/{file}", numeric=sql_list(numeric), categorical=sql_list(categorical))
 
 
-def set_feature_source(con: duckdb.DuckDBPyConnection, as_of: str, sample_pct: int) -> None:
-    con.execute(read_sql("features/00_feature_source.sql", as_of=as_of, sample_pct=str(int(sample_pct))))
+def set_feature_source(con: duckdb.DuckDBPyConnection, as_of: str, sample_pct: int,
+                       only_split: str | None = None) -> None:
+    customer_filter = "TRUE"
+    if only_split:
+        if only_split not in ("train", "valid", "test"):
+            raise ValueError(f"unknown split {only_split!r}")
+        splits = (path("features_dir") / "splits.parquet").as_posix()
+        customer_filter = (f"customer_ID IN (SELECT customer_ID FROM read_parquet('{splits}') "
+                           f"WHERE split = '{only_split}')")
+    con.execute(read_sql("features/00_feature_source.sql", as_of=as_of, sample_pct=str(int(sample_pct)),
+                         customer_filter=customer_filter))
 
 
 def split_sql() -> str:
@@ -66,8 +75,8 @@ def copy_to_parquet(con: duckdb.DuckDBPyConnection, sql: str, out: Path) -> None
     con.execute(f"COPY ({query}) TO '{out.as_posix()}' (FORMAT parquet, COMPRESSION zstd)")
 
 
-def output_path(as_of: str, sample_pct: int) -> Path:
-    suffix = "" if sample_pct >= 100 else f"_sample{sample_pct}"
+def output_path(as_of: str, sample_pct: int, only_split: str | None = None) -> Path:
+    suffix = ("" if sample_pct >= 100 else f"_sample{sample_pct}") + (f"_{only_split}" if only_split else "")
     return path("features_dir") / f"features_asof_{as_of}{suffix}.parquet"
 
 
@@ -94,17 +103,17 @@ def _rss_gb() -> str:
         return "n/a"
 
 
-def build_features(as_of: str, sample_pct: int) -> Path:
+def build_features(as_of: str, sample_pct: int, only_split: str | None = None) -> Path:
     t0 = time.time()
     con = connect()
     register_sources(con)
     splits = build_split(con)
-    set_feature_source(con, as_of, sample_pct)
+    set_feature_source(con, as_of, sample_pct, only_split)
     numeric, categorical = feature_columns(con)
     print(f"Source columns: {len(numeric)} numeric, {len(categorical)} categorical "
-          f"(as of {as_of}, {sample_pct}% of customers)")
+          f"(as of {as_of}, {sample_pct}% of customers{', ' + only_split + ' split only' if only_split else ''})")
 
-    out = output_path(as_of, sample_pct)
+    out = output_path(as_of, sample_pct, only_split)
     parts_dir = out.parent / f"_parts_{out.stem}"
     parts = {}
     for key, file in BLOCKS.items():
@@ -137,9 +146,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--as-of", default=cfg["as_of"], help="use statements up to this date (YYYY-MM-DD)")
     parser.add_argument("--sample-pct", type=int, default=100, help="percent of customers to keep (dev runs)")
+    parser.add_argument("--split", choices=["train", "valid", "test"], default=None,
+                        help="build features only for this split's customers (Phase 4 rescoring)")
     opts = parser.parse_args()
     pd.Timestamp(opts.as_of)  # fail fast on a malformed date
-    build_features(opts.as_of, opts.sample_pct)
+    build_features(opts.as_of, opts.sample_pct, opts.split)
 
 
 if __name__ == "__main__":

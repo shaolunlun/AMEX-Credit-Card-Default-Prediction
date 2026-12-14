@@ -34,9 +34,9 @@ class Split:
         return pd.DataFrame(self.X[:, idx], columns=cols)
 
 
-def features_file(as_of: str | None = None, sample_pct: int | None = None):
+def features_file(as_of: str | None = None, sample_pct: int | None = None, only_split: str | None = None):
     cfg = load_config()["features"]
-    f = output_path(as_of or cfg["as_of"], sample_pct or 100)
+    f = output_path(as_of or cfg["as_of"], sample_pct or 100, only_split)
     if not f.exists():
         raise FileNotFoundError(f"{f} not found: run `uv run python -m amex.features` first")
     return f
@@ -50,12 +50,16 @@ def feature_names(file=None) -> list[str]:
 
 
 def load_split(split: str, columns: list[str] | None = None, as_of: str | None = None,
-               sample_pct: int | None = None, batch_rows: int = 20_000) -> Split:
-    """Rows of one split ('train', 'valid' or 'test'), in customer_ID order."""
+               sample_pct: int | None = None, split_file: bool = False, batch_rows: int = 20_000) -> Split:
+    """Rows of one split ('train', 'valid' or 'test'), in customer_ID order.
+
+    split_file=True reads a file built for that split only (`amex.features --split test`).
+    """
     if split not in ("train", "valid", "test"):
         raise ValueError(f"unknown split {split!r}")
-    file = features_file(as_of, sample_pct).as_posix()
-    columns = columns or feature_names(features_file(as_of, sample_pct))
+    src = features_file(as_of, sample_pct, split if split_file else None)
+    file = src.as_posix()
+    columns = columns or feature_names(src)
     cfg = load_config()["duckdb"]
     con = duckdb.connect(config={"memory_limit": cfg["memory_limit"], "threads": cfg["threads"]})
 

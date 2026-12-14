@@ -23,10 +23,16 @@ uv run python -m amex.train --model all --sample-pct 10   # dev run of both mode
 uv run python -m amex.train --model logreg                # baseline (~1 min)
 uv run python -m amex.train --model lgbm                  # 3 imbalance variants
 uv run python -m amex.evaluate           # validation comparison, bootstrap CIs, chosen model
-uv run pytest                            # SQL logic, Amex metric and model helpers
+uv run python -m amex.threshold          # cost-based threshold on validation (costs in config.yaml)
+uv run python -m amex.evaluate --split test   # final test evaluation, run once
+uv run python -m amex.stability build    # test-customer features as of 11 earlier month-ends (~8 min)
+uv run python -m amex.stability score    # performance by as-of month
+uv run python -m amex.explain            # SHAP: global importance + highest-risk customers
+uv run pytest                            # SQL logic, Amex metric, threshold and model helpers
 ```
 
 Findings so far: [data dictionary](reports/data_dictionary.md), [EDA](reports/eda.md),
-[model comparison](reports/models.md), [decision log](docs/decisions.md).
+[model comparison](reports/models.md), [threshold, test results, stability and SHAP](reports/final_evaluation.md),
+[decision log](docs/decisions.md).
 
 The raw data is never committed (Kaggle's rules forbid redistribution); `data/` is gitignored.

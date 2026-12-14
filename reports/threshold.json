@@ -1,0 +1,29 @@
+{
+  "model": "lgbm_none",
+  "costs": {
+    "approve_defaulter": 10.0,
+    "reject_good": 1.0
+  },
+  "threshold": 0.09683009923412204,
+  "threshold_scale": "real-world default probability (prior-corrected, non-defaulters x20)",
+  "bayes_threshold": 0.09090909090909091,
+  "valid": {
+    "logreg": {
+      "threshold": 0.07965502106389791,
+      "flag_rate": 0.056991669107107075,
+      "recall": 0.6452535906642729,
+      "precision": 0.19440171734757694,
+      "precision_sample": 0.8283635839815615,
+      "cost_per_1000": 106.82385671789022
+    },
+    "lgbm": {
+      "threshold": 0.09683009923412204,
+      "flag_rate": 0.04499915226806825,
+      "recall": 0.690754039497307,
+      "precision": 0.2635725295427299,
+      "precision_sample": 0.8774230330672748,
+      "cost_per_1000": 86.23745742073706
+    }
+  },
+  "valid_cost_approve_everyone": 171.70424944897425
+}

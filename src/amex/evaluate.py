@@ -1,6 +1,7 @@
-"""Phase 3: compare the fitted models on the validation split.
+"""Compare the fitted models on validation (Phase 3) and score the test split once (Phase 4).
 
-    uv run python -m amex.evaluate
+    uv run python -m amex.evaluate                 # validation comparison, picks the variant
+    uv run python -m amex.evaluate --split test    # final test evaluation (after amex.threshold)
 
 Reads data/predictions/valid_<model>.parquet (written by amex.train) and reports, per model:
   amex         the competition metric, 0.5 * (gini + top4)
@@ -129,7 +130,7 @@ def plot_roc_pr(y: np.ndarray, scores: pd.DataFrame, chosen: str, table: pd.Data
     return save(fig, "model_01_roc_pr_valid.png")
 
 
-def main() -> None:
+def compare_validation() -> None:
     cfg = load_config()
     y, scores = load_predictions("valid")
     table = pd.DataFrame({name: score_metrics(y, scores[name].to_numpy()) for name in scores}).T
@@ -163,6 +164,96 @@ def main() -> None:
     print(f"\nchosen LightGBM variant: {chosen} ({reason})")
     if "logreg" in scores:
         print("figure:", plot_roc_pr(y, scores, chosen, table))
+
+
+
+# --------------------------------------------------------------------------- final test (Phase 4)
+
+
+def predict_test() -> tuple[np.ndarray, pd.DataFrame]:
+    """Score the test split with the baseline and the chosen LightGBM; save the predictions."""
+    import joblib
+    import lightgbm as lgb
+
+    from amex.dataset import load_split
+
+    booster = lgb.Booster(model_file=str(MODELS_DIR / "lgbm.txt"))
+    lr = joblib.load(MODELS_DIR / "logreg.joblib")
+    te = load_split("test", columns=booster.feature_name())
+    scores = pd.DataFrame({"logreg": lr["pipeline"].predict_proba(te.frame(lr["columns"]))[:, 1],
+                           "lgbm": booster.predict(te.X)})
+    PRED_DIR.mkdir(parents=True, exist_ok=True)
+    for name in scores:
+        pd.DataFrame({"customer_ID": te.customer_ID, "target": te.y, "score": scores[name]}).to_parquet(
+            PRED_DIR / f"test_{name}.parquet", index=False)
+    return te.y, scores
+
+
+def final_test(n_boot: int = 200) -> None:
+    """One evaluation of the test split, with everything fixed on validation beforehand."""
+    from amex.threshold import at_threshold, costs, to_population_prob
+
+    cfg = load_config()
+    thr = json.loads((path("reports_dir") / "threshold.json").read_text())
+    c_fn, c_fp = costs()
+    if thr["costs"] != {"approve_defaulter": c_fn, "reject_good": c_fp}:
+        raise ValueError("costs in config.yaml changed since amex.threshold ran: rerun it first")
+    thresholds = {"logreg": thr["valid"]["logreg"]["threshold"], "lgbm": thr["threshold"]}
+    y, scores = predict_test()
+
+    def summary(yy, ss):
+        out = {}
+        for name in ss:
+            s = ss[name].to_numpy()
+            at = at_threshold(yy, to_population_prob(s), thresholds[name], c_fn, c_fp)
+            out[name] = {**score_metrics(yy, s), **{k: at[k] for k in (
+                "threshold", "recall", "precision", "precision_sample", "flag_rate", "cost_per_1000")}}
+        return pd.DataFrame(out).T
+
+    table = summary(y, scores)
+    rng = np.random.default_rng(cfg["seed"])
+    boots = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, len(y), len(y))
+        b = summary(y[idx], scores.iloc[idx].reset_index(drop=True))
+        boots.append(b.assign(model=b.index))
+    boot = pd.concat(boots, keys=range(n_boot), names=["b", "row"]).reset_index()
+    metrics = ["amex", "gini", "top4", "roc_auc", "pr_auc", "pr_auc_pop", "recall", "precision", "cost_per_1000"]
+    for m in metrics:
+        q = boot.groupby("model")[m].quantile([0.025, 0.975]).unstack()
+        table[f"{m}_ci_low"], table[f"{m}_ci_high"] = q[0.025], q[0.975]
+    wide = boot.pivot(index="b", columns="model", values=["amex", "cost_per_1000"])
+    diff = {m: (wide[m]["lgbm"] - wide[m]["logreg"]).quantile([0.025, 0.975]).tolist() for m in ("amex", "cost_per_1000")}
+    approve_all = float(c_fn * y.sum() / (y.sum() + NEGATIVE_WEIGHT * (1 - y).sum()) * 1000)
+
+    table.index.name = "model"
+    table.to_csv(path("reports_dir") / "test_results.csv", float_format="%.5f")
+    summary_json = {
+        "test_customers": int(len(y)), "default_rate_sample": float(y.mean()), "bootstrap_resamples": n_boot,
+        "lgbm_minus_logreg": {
+            "amex": float(table.loc["lgbm", "amex"] - table.loc["logreg", "amex"]), "amex_ci95": diff["amex"],
+            "cost_per_1000": float(table.loc["lgbm", "cost_per_1000"] - table.loc["logreg", "cost_per_1000"]),
+            "cost_per_1000_ci95": diff["cost_per_1000"]},
+        "cost_per_1000_approve_everyone": approve_all,
+        "costs": thr["costs"], "thresholds_from_validation": thresholds,
+    }
+    (path("reports_dir") / "test_summary.json").write_text(json.dumps(summary_json, indent=2) + "\n")
+    pd.set_option("display.width", 220)
+    print(table[["amex", "amex_ci_low", "amex_ci_high", "gini", "top4", "roc_auc", "pr_auc", "pr_auc_pop"]].round(4))
+    print(table[["threshold", "recall", "precision", "precision_sample", "flag_rate", "cost_per_1000",
+                 "cost_per_1000_ci_low", "cost_per_1000_ci_high"]].round(4))
+    print(json.dumps(summary_json, indent=2))
+
+
+def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--split", choices=["valid", "test"], default="valid")
+    if ap.parse_args().split == "valid":
+        compare_validation()
+    else:
+        final_test()
 
 
 if __name__ == "__main__":

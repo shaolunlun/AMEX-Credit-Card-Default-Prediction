@@ -66,3 +66,17 @@ model:
   #   balanced    n_non_default/n_default  upweight defaulters to 50/50 (~2.86)
   #   population  1/20                   undo Amex's 5% subsample: each non-defaulter counts 20
   imbalance_variants: [none, balanced, population]
+
+stability:
+  # Phase 4: rebuild test customers' features as of each month-end in this range and rescore
+  first_as_of: "2017-04-30"
+  last_as_of: "2018-03-31"
+
+costs:
+  # Phase 4 decision threshold. Relative cost of each kind of wrong decision, in one money unit.
+  # Assumption, not data: a customer approved who then defaults loses roughly their balance;
+  # a good customer rejected loses roughly a year of fees and interest margin. 10:1 is a
+  # deliberately round ratio; reports/threshold.md shows how the threshold moves for others.
+  approve_defaulter: 10   # false negative: model says "low risk", customer defaults
+  reject_good: 1          # false positive: model says "high risk", customer would have paid
+  sensitivity_ratios: [1, 2, 3, 5, 7, 10, 15, 20, 30, 50]   # approve_defaulter / reject_good
