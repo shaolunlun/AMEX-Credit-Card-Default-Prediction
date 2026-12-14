@@ -24,3 +24,4 @@ kaggle.json
 access_token
 .env
 .claude/launch.json
+docs/*.pdf

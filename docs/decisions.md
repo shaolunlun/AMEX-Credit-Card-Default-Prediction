@@ -17,6 +17,27 @@ a small **toy** example is used instead: Kaggle's rules forbid redistributing th
 [Phase 7: README, cleanup and resume bullets](#phase-7-readme-cleanup-and-resume-bullets) ·
 [Possible next steps](#possible-next-steps)
 
+**How to study it.** Each phase reads on its own. For a first pass, read each phase's
+headline paragraph and its interview questions, then come back to the numbered decisions
+for the reasons. The "Problems hit" tables make good answers to "tell me about a challenge".
+Numbers in brackets such as (2.10) point to the decision where a fact was first established.
+
+**The numbers to know by heart** (test set, 68,837 customers, unless stated):
+
+| Topic | Number |
+|---|---|
+| Data | 5,531,451 statements, 458,913 customers, 188 raw fields → 1,044 model inputs |
+| Default rate | 25.9% in Kaggle's file; about 1.7% in the real world (non-defaulters sampled at 5%) |
+| Split | 70/15/15 by customer: 321,240 / 68,836 / 68,837 |
+| Amex metric | LightGBM 0.789 [0.783–0.796] vs logistic regression 0.709; difference +0.081 [0.075–0.087] |
+| ROC-AUC | 0.961 vs 0.940 |
+| Threshold | 0.097 real-world probability, chosen on validation at costs 10 : 1 (Bayes rule: 1/11 = 0.091) |
+| At the threshold | 4.4% flagged, recall 68.6%, precision 26.5% at the real-world mix (87.8% on Kaggle's sample) |
+| Cost per 1,000 | 86.6 vs 109.7 for the baseline and 171.7 for approving everyone |
+| Stability | Amex 0.636 with history only to April 2017 → 0.789 with the full year |
+| SHAP | P_2 carries 12.9% of total importance; 99.8% of the 1,000 highest-scored customers defaulted |
+| Drift | Score PSI 0.003 (April 2019 group) and 0.066 (October 2019, traced to B_29; 0.005 without it) |
+
 ---
 
 ## Phase 0: setup and data
@@ -920,7 +941,7 @@ Headline (validation split, 68,836 customers): logistic regression **0.7176**, L
 - **Why they tie:** reweighting mainly moves all predicted probabilities up (`balanced`) or
   down (`population`); the order of customers, which is all the Amex metric looks at, barely
   changes. The probabilities do differ, which matters for the Phase 4 threshold: there the
-  `none` model's scores are converted to real-world probabilities (Open decisions).
+  `none` model's scores are converted to real-world probabilities (4.2).
 
 ### 3.8 Uncertainty: paired bootstrap, 200 resamples
 
