@@ -3,6 +3,7 @@
     uv run python -m amex.features --sample-pct 10      # dev run on 10% of customers
     uv run python -m amex.features                      # full data
     uv run python -m amex.features --as-of 2017-12-31 --split test   # earlier month, test customers (Phase 4)
+    uv run python -m amex.features --source kaggle_test --as-of 2019-10-31 --sample-pct 10   # drift (Phase 5)
 
 Each block in sql/features/ is written straight from DuckDB to parquet, then the blocks are
 joined on customer_ID into one file: data/features/features_asof_<date>[_sample<pct>].parquet.
@@ -103,18 +104,36 @@ def _rss_gb() -> str:
         return "n/a"
 
 
-def build_features(as_of: str, sample_pct: int, only_split: str | None = None) -> Path:
+def kaggle_test_groups(con: duckdb.DuckDBPyConnection, out: Path) -> Path:
+    """Stand-in for the split table when the source is Kaggle's unlabelled test.parquet:
+    split = 'kaggle_test_<month of last statement>' (two groups: 2019-04 and 2019-10), no target."""
+    copy_to_parquet(con, """
+        SELECT customer_ID, 'kaggle_test_' || strftime(MAX(S_2), '%Y-%m') AS split, NULL::TINYINT AS target
+        FROM feature_source GROUP BY customer_ID""", out)
+    return out
+
+
+def build_features(as_of: str, sample_pct: int, only_split: str | None = None, source: str = "train") -> Path:
+    """source='kaggle_test' builds the same features from test.parquet (Phase 5 drift),
+    in a throwaway in-memory database so the project's views are untouched."""
     t0 = time.time()
-    con = connect()
-    register_sources(con)
-    splits = build_split(con)
+    kaggle = source == "kaggle_test"
+    if kaggle and only_split:
+        raise ValueError("--split applies to the labelled train source only")
+    con = connect(in_memory=kaggle)
+    register_sources(con, source)
+    if not kaggle:
+        splits = build_split(con)
     set_feature_source(con, as_of, sample_pct, only_split)
     numeric, categorical = feature_columns(con)
     print(f"Source columns: {len(numeric)} numeric, {len(categorical)} categorical "
-          f"(as of {as_of}, {sample_pct}% of customers{', ' + only_split + ' split only' if only_split else ''})")
+          f"(source {source}, as of {as_of}, {sample_pct}% of customers"
+          f"{', ' + only_split + ' split only' if only_split else ''})")
 
-    out = output_path(as_of, sample_pct, only_split)
+    out = output_path(as_of, sample_pct, "kaggle_test" if kaggle else only_split)
     parts_dir = out.parent / f"_parts_{out.stem}"
+    if kaggle:
+        splits = kaggle_test_groups(con, parts_dir / "groups.parquet")
     parts = {}
     for key, file in BLOCKS.items():
         t = time.time()
@@ -148,9 +167,11 @@ def main() -> None:
     parser.add_argument("--sample-pct", type=int, default=100, help="percent of customers to keep (dev runs)")
     parser.add_argument("--split", choices=["train", "valid", "test"], default=None,
                         help="build features only for this split's customers (Phase 4 rescoring)")
+    parser.add_argument("--source", choices=["train", "kaggle_test"], default="train",
+                        help="kaggle_test = Kaggle's unlabelled later months, for drift (Phase 5)")
     opts = parser.parse_args()
     pd.Timestamp(opts.as_of)  # fail fast on a malformed date
-    build_features(opts.as_of, opts.sample_pct, opts.split)
+    build_features(opts.as_of, opts.sample_pct, opts.split, opts.source)
 
 
 if __name__ == "__main__":

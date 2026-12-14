@@ -3,7 +3,9 @@
 -- Why: the community parquet stores 95 features as integers (its author removed the
 -- uniform noise Amex added to the raw data). Integer columns cannot hold NaN, so a
 -- missing value is stored as -1. Checked in Phase 0: no integer column contains NULL,
--- and these 55 are exactly the integer columns that contain -1. Left as -1, a missing
+-- and these 55 are exactly the integer columns that contain -1 in train.parquet. Phase 5
+-- added D_86: it never contains -1 in train, but does in the later test.parquet
+-- (1,067 rows), where it means missing like everywhere else. Left as -1, a missing
 -- value would drag every mean/min/std towards -1; as NULL, SQL aggregates skip it.
 --
 -- S_2 (statement date) arrives as text 'YYYY-MM-DD'; parse it once here.
@@ -65,6 +67,7 @@ SELECT * REPLACE (
     NULLIF(D_139, -1)     AS D_139,
     NULLIF(D_140, -1)     AS D_140,
     NULLIF(D_143, -1)     AS D_143,
-    NULLIF(D_145, -1)     AS D_145
+    NULLIF(D_145, -1)     AS D_145,
+    NULLIF(D_86, -1)      AS D_86
 )
 FROM statements;

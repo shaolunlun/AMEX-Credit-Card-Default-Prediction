@@ -1,0 +1,27 @@
+{
+  "b29_what_if": {
+    "score_psi_as_is": 0.065640442893697,
+    "score_psi_b29_missing": 0.005469311315041916,
+    "b29_inputs": 6,
+    "ref_b29_last_missing_share": 0.9407794941646287,
+    "group_b29_last_missing_share": 4.4210619390777666e-05
+  },
+  "r1_noise_splits": {
+    "splits_on_r1_inputs": 497,
+    "splits_on_r1_level_inputs": 352,
+    "level_splits_inside_noise_band": 187
+  },
+  "inputs_above_0.25": {
+    "psi 2019-04": 35,
+    "psi 2019-10": 46
+  },
+  "inputs_0.1_to_0.25": {
+    "psi 2019-04": 16,
+    "psi 2019-10": 20
+  },
+  "flagged_sources": [
+    "B_29",
+    "R_1",
+    "D_121"
+  ]
+}
